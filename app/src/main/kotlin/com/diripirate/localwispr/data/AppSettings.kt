@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONObject
 
 enum class TranscriptionMode(val id: String) {
     LOCAL("local"),
@@ -33,6 +34,88 @@ enum class BubbleIconStyle(val id: String, val label: String) {
     companion object {
         fun fromId(id: String?): BubbleIconStyle =
             entries.firstOrNull { it.id == id } ?: MICROPHONE
+    }
+}
+
+enum class BubbleShape(val id: String, val label: String) {
+    CIRCLE("circle", "Redondo"),
+    ROUNDED_SQUARE("rounded_square", "Cuadrado redondeado");
+
+    companion object {
+        fun fromId(id: String?): BubbleShape =
+            entries.firstOrNull { it.id == id } ?: CIRCLE
+    }
+}
+
+enum class WritingStyle(val id: String, val label: String, val description: String) {
+    NORMAL(
+        id = "normal",
+        label = "Normal",
+        description = "Puntuación estándar con signos de apertura (¡ ¿) y punto final.",
+    ),
+    INFORMAL(
+        id = "informal",
+        label = "Informal",
+        description = "Sin signos de apertura (¡ ¿) y quitando el último punto final del mensaje.",
+    );
+
+    companion object {
+        fun fromId(id: String?): WritingStyle =
+            entries.firstOrNull { it.id == id } ?: NORMAL
+    }
+}
+
+enum class AppCategory(val label: String) {
+    MESSAGING("Mensajería"),
+    EMAIL("Correo electrónico"),
+}
+
+data class KnownApp(
+    val id: String,
+    val name: String,
+    val category: AppCategory,
+    val packageNames: Set<String>,
+)
+
+/**
+ * Curated catalog of popular Android messaging and email apps so per-app writing style rules
+ * work without needing the invasive QUERY_ALL_PACKAGES permission.
+ */
+object KnownAppsCatalog {
+    val apps: List<KnownApp> = listOf(
+        // Messaging
+        KnownApp("whatsapp", "WhatsApp", AppCategory.MESSAGING, setOf("com.whatsapp", "com.whatsapp.w4b")),
+        KnownApp(
+            "telegram",
+            "Telegram",
+            AppCategory.MESSAGING,
+            setOf("org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram"),
+        ),
+        KnownApp("signal", "Signal", AppCategory.MESSAGING, setOf("org.thoughtcrime.securesms")),
+        KnownApp("threema", "Threema", AppCategory.MESSAGING, setOf("ch.threema.app")),
+        KnownApp("instagram", "Instagram", AppCategory.MESSAGING, setOf("com.instagram.android")),
+        KnownApp("messenger", "Messenger", AppCategory.MESSAGING, setOf("com.facebook.orca")),
+        KnownApp("discord", "Discord", AppCategory.MESSAGING, setOf("com.discord")),
+        KnownApp("slack", "Slack", AppCategory.MESSAGING, setOf("com.Slack")),
+        KnownApp("teams", "Microsoft Teams", AppCategory.MESSAGING, setOf("com.microsoft.teams")),
+        KnownApp(
+            "sms",
+            "Mensajes (SMS)",
+            AppCategory.MESSAGING,
+            setOf("com.google.android.apps.messaging", "com.samsung.android.messaging"),
+        ),
+        // Email
+        KnownApp("gmail", "Gmail", AppCategory.EMAIL, setOf("com.google.android.gm")),
+        KnownApp("outlook", "Outlook", AppCategory.EMAIL, setOf("com.microsoft.office.outlook")),
+        KnownApp("protonmail", "Proton Mail", AppCategory.EMAIL, setOf("ch.protonmail.android")),
+        KnownApp("samsung_mail", "Samsung Email", AppCategory.EMAIL, setOf("com.samsung.android.email.provider")),
+        KnownApp("thunderbird", "Thunderbird / K-9", AppCategory.EMAIL, setOf("net.thunderbird.android", "com.fsck.k9")),
+        KnownApp("spark", "Spark Mail", AppCategory.EMAIL, setOf("com.readdle.spark")),
+    )
+
+    fun findByPackage(packageName: String?): KnownApp? {
+        if (packageName.isNullOrBlank()) return null
+        return apps.firstOrNull { packageName in it.packageNames }
     }
 }
 
@@ -99,6 +182,9 @@ data class WisprSettings(
     val bubbleSizeDp: Int = DEFAULT_BUBBLE_SIZE_DP,
     val bubbleAlpha: Float = DEFAULT_BUBBLE_ALPHA,
     val bubbleIconStyle: BubbleIconStyle = BubbleIconStyle.MICROPHONE,
+    val bubbleShape: BubbleShape = BubbleShape.CIRCLE,
+    val defaultWritingStyle: WritingStyle = WritingStyle.NORMAL,
+    val appWritingStyleOverrides: Map<String, WritingStyle> = emptyMap(),
     val insertionTimingMode: InsertionTimingMode = InsertionTimingMode.ON_STOP,
     val pauseDurationMs: Int = DEFAULT_PAUSE_DURATION_MS,
     val geminiApiKey: String = "",
@@ -121,6 +207,14 @@ data class WisprSettings(
         .distinct()
         .take(1000)
 
+    fun writingStyleForPackage(packageName: String?): WritingStyle {
+        val known = KnownAppsCatalog.findByPackage(packageName)
+        if (known != null) {
+            appWritingStyleOverrides[known.id]?.let { return it }
+        }
+        return defaultWritingStyle
+    }
+
     companion object {
         const val DEFAULT_GEMINI_LIVE_MODEL = "gemini-transcribe-live-1"
         const val DEFAULT_GEMINI_REST_MODEL = "gemini-3.5-flash-lite"
@@ -131,6 +225,31 @@ data class WisprSettings(
         const val MIN_BUBBLE_ALPHA = 0.25f
         const val MAX_BUBBLE_ALPHA = 1.0f
         const val DEFAULT_PAUSE_DURATION_MS = 1200
+
+        internal fun encodeAppStyles(map: Map<String, WritingStyle>): String {
+            val obj = JSONObject()
+            map.forEach { (k, v) -> obj.put(k, v.id) }
+            return obj.toString()
+        }
+
+        internal fun decodeAppStyles(raw: String?): Map<String, WritingStyle> {
+            if (raw.isNullOrBlank()) return emptyMap()
+            return try {
+                val obj = JSONObject(raw)
+                val out = linkedMapOf<String, WritingStyle>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val value = obj.optString(key, "")
+                    if (value.isNotEmpty()) {
+                        out[key] = WritingStyle.fromId(value)
+                    }
+                }
+                out
+            } catch (_: Exception) {
+                emptyMap()
+            }
+        }
     }
 }
 
@@ -146,6 +265,9 @@ object AppSettings {
     private const val KEY_BUBBLE_SIZE_DP = "bubble_size_dp"
     private const val KEY_BUBBLE_ALPHA = "bubble_alpha"
     private const val KEY_BUBBLE_ICON = "bubble_icon_style"
+    private const val KEY_BUBBLE_SHAPE = "bubble_shape"
+    private const val KEY_DEFAULT_WRITING_STYLE = "default_writing_style"
+    private const val KEY_APP_WRITING_STYLES = "app_writing_styles_json"
     private const val KEY_INSERTION_TIMING = "insertion_timing_mode"
     private const val KEY_PAUSE_DURATION_MS = "pause_duration_ms"
     private const val KEY_GEMINI_API_KEY = "gemini_api_key"
@@ -184,6 +306,9 @@ object AppSettings {
             bubbleAlpha = p.getFloat(KEY_BUBBLE_ALPHA, WisprSettings.DEFAULT_BUBBLE_ALPHA)
                 .coerceIn(WisprSettings.MIN_BUBBLE_ALPHA, WisprSettings.MAX_BUBBLE_ALPHA),
             bubbleIconStyle = BubbleIconStyle.fromId(p.getString(KEY_BUBBLE_ICON, BubbleIconStyle.MICROPHONE.id)),
+            bubbleShape = BubbleShape.fromId(p.getString(KEY_BUBBLE_SHAPE, BubbleShape.CIRCLE.id)),
+            defaultWritingStyle = WritingStyle.fromId(p.getString(KEY_DEFAULT_WRITING_STYLE, WritingStyle.NORMAL.id)),
+            appWritingStyleOverrides = WisprSettings.decodeAppStyles(p.getString(KEY_APP_WRITING_STYLES, null)),
             insertionTimingMode = InsertionTimingMode.fromId(p.getString(KEY_INSERTION_TIMING, InsertionTimingMode.ON_STOP.id)),
             pauseDurationMs = p.getInt(KEY_PAUSE_DURATION_MS, WisprSettings.DEFAULT_PAUSE_DURATION_MS)
                 .coerceIn(600, 2500),
@@ -235,6 +360,9 @@ object AppSettings {
             .putInt(KEY_BUBBLE_SIZE_DP, clamped.bubbleSizeDp)
             .putFloat(KEY_BUBBLE_ALPHA, clamped.bubbleAlpha)
             .putString(KEY_BUBBLE_ICON, clamped.bubbleIconStyle.id)
+            .putString(KEY_BUBBLE_SHAPE, clamped.bubbleShape.id)
+            .putString(KEY_DEFAULT_WRITING_STYLE, clamped.defaultWritingStyle.id)
+            .putString(KEY_APP_WRITING_STYLES, WisprSettings.encodeAppStyles(clamped.appWritingStyleOverrides))
             .putString(KEY_INSERTION_TIMING, clamped.insertionTimingMode.id)
             .putInt(KEY_PAUSE_DURATION_MS, clamped.pauseDurationMs)
             .putString(KEY_GEMINI_API_KEY, clamped.geminiApiKey.trim())

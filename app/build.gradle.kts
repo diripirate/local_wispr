@@ -59,8 +59,9 @@ android {
         applicationId = "com.diripirate.localwispr"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+        versionCode = 10 + ciRunNumber
+        versionName = "1.2.$ciRunNumber"
 
         ndk {
             abiFilters += "arm64-v8a"

@@ -46,6 +46,7 @@ import com.diripirate.localwispr.cloud.GeminiLiveClient
 import com.diripirate.localwispr.cloud.GeminiPostProcessor
 import com.diripirate.localwispr.data.AppSettings
 import com.diripirate.localwispr.data.BubbleIconStyle
+import com.diripirate.localwispr.data.BubbleShape
 import com.diripirate.localwispr.data.DictationEntry
 import com.diripirate.localwispr.data.DictationHistory
 import com.diripirate.localwispr.data.GeminiCloudMode
@@ -53,6 +54,7 @@ import com.diripirate.localwispr.data.InsertionTimingMode
 import com.diripirate.localwispr.data.PolishStyle
 import com.diripirate.localwispr.data.TranscriptionMode
 import com.diripirate.localwispr.data.WisprSettings
+import com.diripirate.localwispr.data.WritingStyle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -155,6 +157,7 @@ class WisprAccessibilityService : AccessibilityService() {
     private var activeHttpCall: Call? = null
     private var activeScreenContext: ScreenContext? = null
     private var activeSettingsSnapshot: WisprSettings = WisprSettings()
+    private var activeWritingStyle: WritingStyle = WritingStyle.NORMAL
     private var recordingStartMs = 0L
     private var streamErrorDuringRecording = false
     private var lastRawUndoText: String? = null
@@ -399,7 +402,7 @@ class WisprAccessibilityService : AccessibilityService() {
             setImageResource(iconResFor(settings.bubbleIconStyle))
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(padPx, padPx, padPx, padPx)
-            background = circleDrawable(COLOR_BG_IDLE, strokeColor = 0x33FFFFFF)
+            background = bubbleBackgroundDrawable(COLOR_BG_IDLE, 0x33FFFFFF, settings)
             elevation = 8 * dp
         }
 
@@ -486,6 +489,17 @@ class WisprAccessibilityService : AccessibilityService() {
             if (sessionState != SessionState.PROCESSING) {
                 img.setImageResource(iconResFor(settings.bubbleIconStyle))
             }
+            val bgColor = when (sessionState) {
+                SessionState.IDLE -> COLOR_BG_IDLE
+                SessionState.RECORDING -> COLOR_BG_RECORDING
+                SessionState.PROCESSING -> COLOR_BG_BUSY
+            }
+            val stroke = when (sessionState) {
+                SessionState.IDLE -> 0x33FFFFFF
+                SessionState.RECORDING -> 0x66FFFFFF
+                SessionState.PROCESSING -> 0x44FFFFFF
+            }
+            img.background = bubbleBackgroundDrawable(bgColor, stroke, settings)
             img.setPadding(padPx, padPx, padPx, padPx)
             img.layoutParams = FrameLayout.LayoutParams(circlePx, circlePx, Gravity.CENTER)
         }
@@ -854,6 +868,11 @@ class WisprAccessibilityService : AccessibilityService() {
         if (focused != null && focused.isEditable && !focused.isPassword) {
             lastFocusedEditableNode = focused
         }
+        val targetPackage = lastFocusedEditableNode?.packageName?.toString()
+            ?: rootInActiveWindow?.packageName?.toString()
+        val resolvedStyle = settings.writingStyleForPackage(targetPackage)
+        activeWritingStyle = resolvedStyle
+
         activeScreenContext = if (settings.useScreenContext) {
             ScreenContextCapture.capture(this, lastFocusedEditableNode)
         } else {
@@ -876,13 +895,14 @@ class WisprAccessibilityService : AccessibilityService() {
             useGeminiCloud -> "Gemini REST"
             else -> "Local"
         }
+        val styleSuffix = if (resolvedStyle == WritingStyle.INFORMAL) " · Informal" else ""
         val statusText = if (isOnPauseMode) "Dictado en vivo (por pausas)…" else "Escuchando…"
 
         hideToastPill()
         updateBubbleAppearance(SessionState.RECORDING)
         showCapsule(
             status = statusText,
-            engineChip = "${settings.language.shortBadge} · $engineTag",
+            engineChip = "${settings.language.shortBadge} · $engineTag$styleSuffix",
             showDone = true,
             showWave = true,
         )
@@ -943,13 +963,15 @@ class WisprAccessibilityService : AccessibilityService() {
                     override fun onSegmentCommitted(newSegment: String) {
                         if (sessionGen.get() != gen) return
                         if (isOnPauseMode && newSegment.isNotBlank()) {
+                            val formattedSeg = WritingStyleFormatter.format(newSegment, activeWritingStyle)
+                            if (formattedSeg.isEmpty()) return
                             synchronized(continuousLock) {
-                                continuousInsertedSegments.add(newSegment)
+                                continuousInsertedSegments.add(formattedSeg)
                                 continuousRawSegments.add(newSegment)
                             }
                             mainHandler.post {
                                 if (sessionGen.get() == gen) {
-                                    insertTextIntoFocusedField(newSegment)
+                                    insertTextIntoFocusedField(formattedSeg)
                                 }
                             }
                         }
@@ -1090,7 +1112,7 @@ class WisprAccessibilityService : AccessibilityService() {
 
             if (sessionGen.get() != gen || rawText.isEmpty()) return@execute
 
-            val finalPiece = if (settings.enableGeminiPolish &&
+            val polishedOrRaw = if (settings.enableGeminiPolish &&
                 settings.polishStyle != PolishStyle.VERBATIM &&
                 settings.geminiApiKey.isNotBlank() &&
                 !useGeminiRest
@@ -1099,8 +1121,9 @@ class WisprAccessibilityService : AccessibilityService() {
             } else {
                 rawText
             }
+            val finalPiece = WritingStyleFormatter.format(polishedOrRaw, activeWritingStyle)
 
-            if (sessionGen.get() != gen) return@execute
+            if (sessionGen.get() != gen || finalPiece.isEmpty()) return@execute
 
             val previewAll = synchronized(continuousLock) {
                 continuousRawSegments.add(rawText)
@@ -1117,7 +1140,7 @@ class WisprAccessibilityService : AccessibilityService() {
     }
 
     private fun computeTrailingDelta(fullText: String): String? {
-        val cleanFull = fullText.trim()
+        val cleanFull = WritingStyleFormatter.format(fullText, activeWritingStyle)
         if (cleanFull.isEmpty()) return null
         val already = synchronized(continuousLock) { continuousInsertedSegments.joinToString(" ").trim() }
         if (already.isEmpty()) return cleanFull
@@ -1131,11 +1154,14 @@ class WisprAccessibilityService : AccessibilityService() {
     private fun finalizeContinuousSession(gen: Long, engineLabel: String, trailingUninserted: String?) {
         if (sessionGen.get() != gen) return
         val settings = activeSettingsSnapshot
+        val formattedTrailing = trailingUninserted
+            ?.let { WritingStyleFormatter.format(it, activeWritingStyle) }
+            ?.takeIf { it.isNotEmpty() }
 
-        if (!trailingUninserted.isNullOrBlank()) {
+        if (formattedTrailing != null) {
             synchronized(continuousLock) {
-                continuousInsertedSegments.add(trailingUninserted)
-                continuousRawSegments.add(trailingUninserted)
+                continuousInsertedSegments.add(formattedTrailing)
+                continuousRawSegments.add(trailingUninserted.trim())
             }
         }
 
@@ -1160,8 +1186,8 @@ class WisprAccessibilityService : AccessibilityService() {
 
         mainHandler.post {
             if (sessionGen.get() != gen) return@post
-            if (!trailingUninserted.isNullOrBlank()) {
-                insertTextIntoFocusedField(trailingUninserted)
+            if (formattedTrailing != null) {
+                insertTextIntoFocusedField(formattedTrailing)
             }
             if (settings.alwaysCopyToClipboard) {
                 copyToClipboard(combinedFinal)
@@ -1386,12 +1412,18 @@ class WisprAccessibilityService : AccessibilityService() {
     ) {
         if (sessionGen.get() != gen) return
         val settings = activeSettingsSnapshot
+        val styledFinal = WritingStyleFormatter.format(finalText, activeWritingStyle)
+        val styledRaw = WritingStyleFormatter.format(rawText, activeWritingStyle)
+        if (styledFinal.isEmpty()) {
+            failAndReset("No se reconoció texto")
+            return
+        }
 
         DictationHistory.add(
             this,
             DictationEntry(
-                finalText = finalText,
-                rawText = rawText,
+                finalText = styledFinal,
+                rawText = styledRaw,
                 engineLabel = engineLabel,
                 languageCode = settings.language.code,
                 polished = polished,
@@ -1400,12 +1432,12 @@ class WisprAccessibilityService : AccessibilityService() {
 
         mainHandler.post {
             if (sessionGen.get() != gen) return@post
-            val inserted = insertTextIntoFocusedField(finalText)
+            val inserted = insertTextIntoFocusedField(styledFinal)
             if (settings.alwaysCopyToClipboard) {
-                copyToClipboard(finalText)
+                copyToClipboard(styledFinal)
             }
-            lastRawUndoText = if (polished && rawText != finalText) rawText else null
-            lastInsertedPolishedText = if (polished && rawText != finalText) finalText else null
+            lastRawUndoText = if (polished && styledRaw != styledFinal) styledRaw else null
+            lastInsertedPolishedText = if (polished && styledRaw != styledFinal) styledFinal else null
 
             resetToIdle()
             val msg = when {
@@ -1562,21 +1594,21 @@ class WisprAccessibilityService : AccessibilityService() {
         val iconRes = iconResFor(settings.bubbleIconStyle)
         when (state) {
             SessionState.IDLE -> {
-                micCircle?.background = circleDrawable(COLOR_BG_IDLE, strokeColor = 0x33FFFFFF)
+                micCircle?.background = bubbleBackgroundDrawable(COLOR_BG_IDLE, 0x33FFFFFF, settings)
                 micCircle?.setImageResource(iconRes)
                 micSpinner?.visibility = View.GONE
                 langBadge?.visibility = View.VISIBLE
                 if (bubbleVisible) bubbleContainer?.alpha = settings.bubbleAlpha
             }
             SessionState.RECORDING -> {
-                micCircle?.background = circleDrawable(COLOR_BG_RECORDING, strokeColor = 0x66FFFFFF)
+                micCircle?.background = bubbleBackgroundDrawable(COLOR_BG_RECORDING, 0x66FFFFFF, settings)
                 micCircle?.setImageResource(iconRes)
                 micSpinner?.visibility = View.GONE
                 langBadge?.visibility = View.GONE
                 bubbleContainer?.alpha = 1f
             }
             SessionState.PROCESSING -> {
-                micCircle?.background = circleDrawable(COLOR_BG_BUSY, strokeColor = 0x44FFFFFF)
+                micCircle?.background = bubbleBackgroundDrawable(COLOR_BG_BUSY, 0x44FFFFFF, settings)
                 micCircle?.setImageDrawable(null)
                 micSpinner?.visibility = View.VISIBLE
                 langBadge?.visibility = View.GONE
@@ -1655,6 +1687,20 @@ class WisprAccessibilityService : AccessibilityService() {
             pill.visibility = View.GONE
         }.start()
     }
+
+    private fun bubbleBackgroundDrawable(fillColor: Int, strokeColor: Int, settings: WisprSettings): GradientDrawable =
+        GradientDrawable().apply {
+            if (settings.bubbleShape == BubbleShape.ROUNDED_SQUARE) {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = (settings.bubbleSizeDp * dp) * 0.28f
+            } else {
+                shape = GradientDrawable.OVAL
+            }
+            setColor(fillColor)
+            if (strokeColor != 0) {
+                setStroke((1.5f * dp).toInt(), strokeColor)
+            }
+        }
 
     private fun circleDrawable(fillColor: Int, strokeColor: Int = 0): GradientDrawable =
         GradientDrawable().apply {

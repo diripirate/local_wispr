@@ -96,16 +96,21 @@ import com.diripirate.localwispr.asr.LocalAsrModel
 import com.diripirate.localwispr.asr.LocalTranscriber
 import com.diripirate.localwispr.asr.ModelCatalog
 import com.diripirate.localwispr.asr.ModelDownloader
+import com.diripirate.localwispr.data.AppCategory
 import com.diripirate.localwispr.data.AppSettings
 import com.diripirate.localwispr.data.BubbleIconStyle
+import com.diripirate.localwispr.data.BubbleShape
 import com.diripirate.localwispr.data.DictationEntry
 import com.diripirate.localwispr.data.DictationHistory
 import com.diripirate.localwispr.data.DictationLanguage
 import com.diripirate.localwispr.data.GeminiCloudMode
 import com.diripirate.localwispr.data.InsertionTimingMode
+import com.diripirate.localwispr.data.KnownApp
+import com.diripirate.localwispr.data.KnownAppsCatalog
 import com.diripirate.localwispr.data.PolishStyle
 import com.diripirate.localwispr.data.TranscriptionMode
 import com.diripirate.localwispr.data.WisprSettings
+import com.diripirate.localwispr.data.WritingStyle
 import com.diripirate.localwispr.service.WisprAccessibilityService
 import com.diripirate.localwispr.ui.theme.LocalWisprTheme
 import com.diripirate.localwispr.ui.theme.WisprColors
@@ -800,12 +805,17 @@ private fun SettingsTab(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Burbuja flotante", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Personaliza visibilidad, icono, tamaño y transparencia.",
+                            "Personaliza visibilidad, forma, icono, tamaño y transparencia.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
                     Spacer(Modifier.width(12.dp))
                     // Live bubble preview
+                    val previewShape = if (settings.bubbleShape == BubbleShape.ROUNDED_SQUARE) {
+                        RoundedCornerShape((settings.bubbleSizeDp * 0.28f).dp)
+                    } else {
+                        CircleShape
+                    }
                     Box(
                         modifier = Modifier
                             .size((settings.bubbleSizeDp + 10).dp)
@@ -813,7 +823,7 @@ private fun SettingsTab(
                         contentAlignment = Alignment.Center,
                     ) {
                         Surface(
-                            shape = CircleShape,
+                            shape = previewShape,
                             color = Color(0xEB131620),
                             border = BorderStroke(1.5.dp, Color(0x33FFFFFF)),
                             modifier = Modifier.size(settings.bubbleSizeDp.dp),
@@ -859,6 +869,35 @@ private fun SettingsTab(
                 )
 
                 HorizontalDivider(color = WisprColors.Border, modifier = Modifier.padding(vertical = 10.dp))
+                Text("Forma del botón", style = MaterialTheme.typography.labelMedium, color = WisprColors.TextSecondary)
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    BubbleShape.entries.forEach { shapeOption ->
+                        val selected = settings.bubbleShape == shapeOption
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onUpdateSettings { it.copy(bubbleShape = shapeOption) } },
+                            label = { Text(shapeOption.label, fontSize = 13.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = WisprColors.Primary,
+                                selectedLabelColor = Color.White,
+                                containerColor = WisprColors.SurfaceElevated,
+                                labelColor = WisprColors.TextPrimary,
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = WisprColors.Border,
+                                selectedBorderColor = WisprColors.Primary,
+                            ),
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
                 Text("Icono del botón", style = MaterialTheme.typography.labelMedium, color = WisprColors.TextSecondary)
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1020,6 +1059,124 @@ private fun SettingsTab(
                     checked = settings.alwaysCopyToClipboard,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(alwaysCopyToClipboard = v) } },
                 )
+            }
+        }
+
+        // Writing Style (Normal vs Informal) & Per-App Messaging/Email Rules
+        item {
+            var showAppRules by remember { mutableStateOf(false) }
+            val customCount = settings.appWritingStyleOverrides.size
+
+            WisprCard {
+                Text("Estilo de escritura", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Elige el estilo por defecto y personalízalo por cada app de mensajería o correo.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(Modifier.height(10.dp))
+                Text("Por defecto (resto de apps)", style = MaterialTheme.typography.labelMedium, color = WisprColors.TextSecondary)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    WritingStyle.entries.forEach { style ->
+                        val selected = settings.defaultWritingStyle == style
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onUpdateSettings { it.copy(defaultWritingStyle = style) } },
+                            label = { Text(style.label, fontSize = 13.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = WisprColors.Primary,
+                                selectedLabelColor = Color.White,
+                                containerColor = WisprColors.SurfaceElevated,
+                                labelColor = WisprColors.TextPrimary,
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = WisprColors.Border,
+                                selectedBorderColor = WisprColors.Primary,
+                            ),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(settings.defaultWritingStyle.description, style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = WisprColors.SurfaceElevated,
+                    border = BorderStroke(1.dp, WisprColors.Border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = if (settings.defaultWritingStyle == WritingStyle.NORMAL) {
+                            "Ejemplo: «¡Hola! ¿Cómo estás? Nos vemos luego.»"
+                        } else {
+                            "Ejemplo: «Hola! Cómo estás? Nos vemos luego»"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = WisprColors.PrimarySoft,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+
+                HorizontalDivider(color = WisprColors.Border, modifier = Modifier.padding(vertical = 10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showAppRules = !showAppRules }
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Apps de mensajería y correo",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            if (customCount == 0) {
+                                "Todas usan el estilo por defecto (${settings.defaultWritingStyle.label})"
+                            } else {
+                                "$customCount apps con estilo personalizado"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Text(
+                        text = if (showAppRules) "Ocultar" else "Configurar",
+                        color = WisprColors.PrimarySoft,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+
+                if (showAppRules) {
+                    Spacer(Modifier.height(10.dp))
+                    AppCategory.entries.forEach { category ->
+                        Text(
+                            text = category.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = WisprColors.PrimarySoft,
+                            modifier = Modifier.padding(top = 8.dp, bottom = 6.dp),
+                        )
+                        KnownAppsCatalog.apps.filter { it.category == category }.forEach { app ->
+                            AppWritingStyleRow(
+                                app = app,
+                                overrideStyle = settings.appWritingStyleOverrides[app.id],
+                                onSelect = { chosen ->
+                                    onUpdateSettings { cur ->
+                                        val next = cur.appWritingStyleOverrides.toMutableMap()
+                                        if (chosen == null) next.remove(app.id) else next[app.id] = chosen
+                                        cur.copy(appWritingStyleOverrides = next)
+                                    }
+                                },
+                            )
+                            HorizontalDivider(color = WisprColors.Border.copy(alpha = 0.5f), modifier = Modifier.padding(vertical = 6.dp))
+                        }
+                    }
+                }
             }
         }
 
@@ -1438,6 +1595,55 @@ private fun HistoryItemCard(entry: DictationEntry) {
                     tint = WisprColors.TextSecondary,
                     modifier = Modifier.size(18.dp),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppWritingStyleRow(
+    app: KnownApp,
+    overrideStyle: WritingStyle?,
+    onSelect: (WritingStyle?) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = app.name,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.width(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            val options = listOf(
+                null to "Defecto",
+                WritingStyle.NORMAL to "Normal",
+                WritingStyle.INFORMAL to "Informal",
+            )
+            options.forEach { (value, label) ->
+                val selected = overrideStyle == value
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (selected) WisprColors.Primary else WisprColors.SurfaceElevated,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (selected) WisprColors.Primary else WisprColors.Border,
+                    ),
+                    modifier = Modifier.clickable { onSelect(value) },
+                ) {
+                    Text(
+                        text = label,
+                        color = if (selected) Color.White else WisprColors.TextSecondary,
+                        fontSize = 11.5.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                }
             }
         }
     }
