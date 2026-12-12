@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Local Wispr</string>
+    <string name="accessibility_service_label">Local Wispr — Dictado por voz</string>
+    <string name="accessibility_service_description">Muestra un botón de dictado solo cuando seleccionas un campo de texto e inserta el texto transcrito sin sustituir tu teclado.</string>
+</resources>
