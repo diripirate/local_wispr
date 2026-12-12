@@ -39,16 +39,17 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.diripirate.localwispr.R
 import com.diripirate.localwispr.asr.LocalTranscriber
-import com.diripirate.localwispr.asr.ModelDownloader
+import com.diripirate.localwispr.audio.PauseSegmenter
 import com.diripirate.localwispr.audio.PcmWavFileRecorder
 import com.diripirate.localwispr.audio.WavCodec
 import com.diripirate.localwispr.cloud.GeminiLiveClient
 import com.diripirate.localwispr.cloud.GeminiPostProcessor
 import com.diripirate.localwispr.data.AppSettings
+import com.diripirate.localwispr.data.BubbleIconStyle
 import com.diripirate.localwispr.data.DictationEntry
 import com.diripirate.localwispr.data.DictationHistory
-import com.diripirate.localwispr.data.DictationLanguage
 import com.diripirate.localwispr.data.GeminiCloudMode
+import com.diripirate.localwispr.data.InsertionTimingMode
 import com.diripirate.localwispr.data.PolishStyle
 import com.diripirate.localwispr.data.TranscriptionMode
 import com.diripirate.localwispr.data.WisprSettings
@@ -56,11 +57,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.Call
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
-import kotlin.math.abs
 import kotlin.math.hypot
 
 class WisprAccessibilityService : AccessibilityService() {
@@ -79,7 +83,6 @@ class WisprAccessibilityService : AccessibilityService() {
         private const val COLOR_TEXT_PRIMARY = 0xFFF8FAFC.toInt()
         private const val COLOR_TEXT_MUTED = 0xFF94A3B8.toInt()
         private const val COLOR_TEXT_INTERIM = 0x99C7D2FE.toInt()
-        private const val COLOR_GREEN = 0xFF10B981.toInt()
         private const val COLOR_CORAL = 0xFFFB7185.toInt()
 
         @Volatile
@@ -110,6 +113,7 @@ class WisprAccessibilityService : AccessibilityService() {
     private var micCircle: ImageView? = null
     private var micSpinner: ProgressBar? = null
     private var langBadge: TextView? = null
+    private var currentWrapPx: Int = 0
 
     private var capsuleView: LinearLayout? = null
     private var capsuleParams: WindowManager.LayoutParams? = null
@@ -140,8 +144,13 @@ class WisprAccessibilityService : AccessibilityService() {
     private var localTranscriber: LocalTranscriber? = null
     private val localModelLock = Any()
 
+    private val segmentExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "wispr-segment-worker").apply { isDaemon = true }
+    }
+
     private var audioRecord: AudioRecord? = null
     private var wavRecorder: PcmWavFileRecorder? = null
+    private var pauseSegmenter: PauseSegmenter? = null
     private var geminiSession: GeminiLiveClient.LiveSession? = null
     private var activeHttpCall: Call? = null
     private var activeScreenContext: ScreenContext? = null
@@ -150,6 +159,11 @@ class WisprAccessibilityService : AccessibilityService() {
     private var streamErrorDuringRecording = false
     private var lastRawUndoText: String? = null
     private var lastInsertedPolishedText: String? = null
+
+    // Continuous on-pause dictation accumulators (guarded by continuousLock)
+    private val continuousLock = Any()
+    private val continuousInsertedSegments = mutableListOf<String>()
+    private val continuousRawSegments = mutableListOf<String>()
 
     private val timerRunnable = object : Runnable {
         override fun run() {
@@ -180,6 +194,7 @@ class WisprAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         cancelCurrentSession(silent = true)
+        segmentExecutor.shutdownNow()
         synchronized(localModelLock) {
             localTranscriber?.release()
             localTranscriber = null
@@ -207,7 +222,7 @@ class WisprAccessibilityService : AccessibilityService() {
     fun onSettingsUpdated() {
         val settings = AppSettings.current(this)
         mainHandler.post {
-            langBadge?.text = settings.language.shortBadge
+            applyBubbleStyle(settings)
             evaluateFocusVisibility()
         }
         reloadLocalEngineIfNeeded(settings)
@@ -324,6 +339,11 @@ class WisprAccessibilityService : AccessibilityService() {
         )
     }
 
+    private fun targetBubbleAlpha(): Float {
+        if (sessionState != SessionState.IDLE) return 1f
+        return AppSettings.current(this).bubbleAlpha
+    }
+
     private fun setBubbleVisible(visible: Boolean) {
         val container = bubbleContainer ?: return
         if (bubbleVisible == visible) return
@@ -335,7 +355,7 @@ class WisprAccessibilityService : AccessibilityService() {
             container.scaleX = 0.8f
             container.scaleY = 0.8f
             container.animate()
-                .alpha(1f)
+                .alpha(targetBubbleAlpha())
                 .scaleX(1f)
                 .scaleY(1f)
                 .setDuration(170L)
@@ -363,14 +383,20 @@ class WisprAccessibilityService : AccessibilityService() {
         createToastOverlay(manager)
     }
 
+    private fun iconResFor(style: BubbleIconStyle): Int = when (style) {
+        BubbleIconStyle.MICROPHONE -> R.drawable.ic_mic
+        BubbleIconStyle.APP_LOGO -> R.drawable.ic_wave
+    }
+
     private fun createBubbleOverlay(manager: WindowManager) {
         val settings = AppSettings.current(this)
-        val circlePx = (48 * dp).toInt()
-        val wrapPx = (58 * dp).toInt()
-        val padPx = (12 * dp).toInt()
+        val circlePx = (settings.bubbleSizeDp * dp).toInt()
+        val wrapPx = ((settings.bubbleSizeDp + 10) * dp).toInt()
+        val padPx = (circlePx * 0.25f).toInt()
+        currentWrapPx = wrapPx
 
         val img = ImageView(this).apply {
-            setImageResource(R.drawable.ic_mic)
+            setImageResource(iconResFor(settings.bubbleIconStyle))
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(padPx, padPx, padPx, padPx)
             background = circleDrawable(COLOR_BG_IDLE, strokeColor = 0x33FFFFFF)
@@ -400,21 +426,26 @@ class WisprAccessibilityService : AccessibilityService() {
 
         val container = FrameLayout(this).apply {
             addView(img, FrameLayout.LayoutParams(circlePx, circlePx, Gravity.CENTER))
-            addView(spin, FrameLayout.LayoutParams((28 * dp).toInt(), (28 * dp).toInt(), Gravity.CENTER))
-            addView(badge, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.END,
-            ).apply {
-                bottomMargin = (2 * dp).toInt()
-                marginEnd = (1 * dp).toInt()
-            })
+            addView(spin, FrameLayout.LayoutParams((circlePx * 0.56f).toInt(), (circlePx * 0.56f).toInt(), Gravity.CENTER))
+            addView(
+                badge,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.END,
+                ).apply {
+                    bottomMargin = (2 * dp).toInt()
+                    marginEnd = (1 * dp).toInt()
+                },
+            )
+            alpha = settings.bubbleAlpha
             visibility = View.GONE
         }
 
         val margin = (10 * dp).toInt()
         val initX = if (settings.bubbleOnRightEdge) screenW - wrapPx - margin else margin
-        val initY = (screenH * settings.bubbleYFraction).toInt().coerceIn((80 * dp).toInt(), screenH - wrapPx - (80 * dp).toInt())
+        val initY = (screenH * settings.bubbleYFraction).toInt()
+            .coerceIn((80 * dp).toInt(), (screenH - wrapPx - (80 * dp).toInt()).coerceAtLeast((80 * dp).toInt()))
 
         val params = WindowManager.LayoutParams(
             wrapPx,
@@ -428,7 +459,7 @@ class WisprAccessibilityService : AccessibilityService() {
             y = initY
         }
 
-        attachBubbleTouchHandler(container, params, wrapPx, margin)
+        attachBubbleTouchHandler(container, params, margin)
 
         micCircle = img
         micSpinner = spin
@@ -443,10 +474,52 @@ class WisprAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun applyBubbleStyle(settings: WisprSettings) {
+        langBadge?.text = settings.language.shortBadge
+
+        val circlePx = (settings.bubbleSizeDp * dp).toInt()
+        val wrapPx = ((settings.bubbleSizeDp + 10) * dp).toInt()
+        val padPx = (circlePx * 0.25f).toInt()
+        currentWrapPx = wrapPx
+
+        micCircle?.let { img ->
+            if (sessionState != SessionState.PROCESSING) {
+                img.setImageResource(iconResFor(settings.bubbleIconStyle))
+            }
+            img.setPadding(padPx, padPx, padPx, padPx)
+            img.layoutParams = FrameLayout.LayoutParams(circlePx, circlePx, Gravity.CENTER)
+        }
+
+        micSpinner?.let { spin ->
+            val spPx = (circlePx * 0.56f).toInt().coerceAtLeast((20 * dp).toInt())
+            spin.layoutParams = FrameLayout.LayoutParams(spPx, spPx, Gravity.CENTER)
+        }
+
+        val container = bubbleContainer ?: return
+        val params = bubbleParams ?: return
+        val margin = (10 * dp).toInt()
+        params.width = wrapPx
+        params.height = wrapPx
+        params.x = if (settings.bubbleOnRightEdge) {
+            (screenW - wrapPx - margin).coerceAtLeast(0)
+        } else {
+            margin
+        }
+        params.y = params.y.coerceIn((40 * dp).toInt(), (screenH - wrapPx - (40 * dp).toInt()).coerceAtLeast((40 * dp).toInt()))
+
+        if (bubbleVisible) {
+            container.alpha = targetBubbleAlpha()
+        }
+
+        try {
+            wm?.updateViewLayout(container, params)
+        } catch (_: Exception) {
+        }
+    }
+
     private fun attachBubbleTouchHandler(
         view: View,
         params: WindowManager.LayoutParams,
-        wrapPx: Int,
         margin: Int,
     ) {
         var downRawX = 0f
@@ -457,6 +530,7 @@ class WisprAccessibilityService : AccessibilityService() {
         val slopPx = 10 * dp
 
         view.setOnTouchListener { v, event ->
+            val wrapPx = currentWrapPx.coerceAtLeast(1)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
@@ -475,8 +549,8 @@ class WisprAccessibilityService : AccessibilityService() {
                         v.animate().scaleX(1.04f).scaleY(1.04f).setDuration(80L).start()
                     }
                     if (dragging) {
-                        params.x = (startX + dx).toInt().coerceIn(0, screenW - wrapPx)
-                        params.y = (startY + dy).toInt().coerceIn((40 * dp).toInt(), screenH - wrapPx - (40 * dp).toInt())
+                        params.x = (startX + dx).toInt().coerceIn(0, (screenW - wrapPx).coerceAtLeast(0))
+                        params.y = (startY + dy).toInt().coerceIn((40 * dp).toInt(), (screenH - wrapPx - (40 * dp).toInt()).coerceAtLeast((40 * dp).toInt()))
                         try { wm?.updateViewLayout(v, params) } catch (_: Exception) {}
                     }
                     true
@@ -485,7 +559,7 @@ class WisprAccessibilityService : AccessibilityService() {
                     v.animate().scaleX(1f).scaleY(1f).setDuration(100L).start()
                     if (dragging) {
                         val snapRight = (params.x + wrapPx / 2) > (screenW / 2)
-                        params.x = if (snapRight) screenW - wrapPx - margin else margin
+                        params.x = if (snapRight) (screenW - wrapPx - margin).coerceAtLeast(0) else margin
                         try { wm?.updateViewLayout(v, params) } catch (_: Exception) {}
                         val yFrac = (params.y.toFloat() / screenH.coerceAtLeast(1)).coerceIn(0.12f, 0.88f)
                         AppSettings.update(this) {
@@ -515,7 +589,6 @@ class WisprAccessibilityService : AccessibilityService() {
             visibility = View.GONE
         }
 
-        // Top status row
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -548,10 +621,13 @@ class WisprAccessibilityService : AccessibilityService() {
                 setColor(0x336366F1)
             }
         }
-        header.addView(engineChip, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { marginEnd = (8 * dp).toInt() })
+        header.addView(
+            engineChip,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = (8 * dp).toInt() },
+        )
 
         val timerTv = TextView(this).apply {
             text = "0:00"
@@ -561,16 +637,18 @@ class WisprAccessibilityService : AccessibilityService() {
         header.addView(timerTv)
         card.addView(header)
 
-        // Waveform + transcript container
         val wave = WaveformOverlayView(this)
-        card.addView(wave, LinearLayout.LayoutParams(
-            (120 * dp).toInt(),
-            (28 * dp).toInt(),
-        ).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            topMargin = (10 * dp).toInt()
-            bottomMargin = (6 * dp).toInt()
-        })
+        card.addView(
+            wave,
+            LinearLayout.LayoutParams(
+                (120 * dp).toInt(),
+                (28 * dp).toInt(),
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = (10 * dp).toInt()
+                bottomMargin = (6 * dp).toInt()
+            },
+        )
 
         val tv = TextView(this).apply {
             textSize = 14.5f
@@ -582,14 +660,16 @@ class WisprAccessibilityService : AccessibilityService() {
             addView(tv)
             visibility = View.GONE
         }
-        card.addView(scroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply {
-            bottomMargin = (8 * dp).toInt()
-        })
+        card.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = (8 * dp).toInt()
+            },
+        )
 
-        // Actions row
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
@@ -608,10 +688,13 @@ class WisprAccessibilityService : AccessibilityService() {
             }
             setOnClickListener { cancelCurrentSession(silent = false) }
         }
-        actions.addView(cancelBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { marginEnd = (8 * dp).toInt() })
+        actions.addView(
+            cancelBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = (8 * dp).toInt() },
+        )
 
         val doneBtn = TextView(this).apply {
             text = "Listo ✓"
@@ -629,10 +712,13 @@ class WisprAccessibilityService : AccessibilityService() {
             }
         }
         actions.addView(doneBtn)
-        card.addView(actions, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = (4 * dp).toInt() })
+        card.addView(
+            actions,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (4 * dp).toInt() },
+        )
 
         val maxW = (screenW - (32 * dp).toInt()).coerceAtMost((360 * dp).toInt())
         val params = WindowManager.LayoutParams(
@@ -764,7 +850,6 @@ class WisprAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Capture focused node & optional screen context BEFORE starting
         val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (focused != null && focused.isEditable && !focused.isPassword) {
             lastFocusedEditableNode = focused
@@ -778,19 +863,25 @@ class WisprAccessibilityService : AccessibilityService() {
         val gen = sessionGen.incrementAndGet()
         activeSettingsSnapshot = settings
         streamErrorDuringRecording = false
+        synchronized(continuousLock) {
+            continuousInsertedSegments.clear()
+            continuousRawSegments.clear()
+        }
         sessionState = SessionState.RECORDING
         recordingStartMs = System.currentTimeMillis()
 
+        val isOnPauseMode = settings.insertionTimingMode == InsertionTimingMode.ON_PAUSE
         val engineTag = when {
             useGeminiCloud && settings.geminiCloudMode == GeminiCloudMode.LIVE_STREAM -> "Gemini Live"
             useGeminiCloud -> "Gemini REST"
             else -> "Local"
         }
+        val statusText = if (isOnPauseMode) "Dictado en vivo (por pausas)…" else "Escuchando…"
 
         hideToastPill()
         updateBubbleAppearance(SessionState.RECORDING)
         showCapsule(
-            status = "Escuchando…",
+            status = statusText,
             engineChip = "${settings.language.shortBadge} · $engineTag",
             showDone = true,
             showWave = true,
@@ -798,7 +889,6 @@ class WisprAccessibilityService : AccessibilityService() {
         mainHandler.removeCallbacks(timerRunnable)
         mainHandler.post(timerRunnable)
 
-        // Start AudioRecord + parallel WAV disk backup
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -830,8 +920,14 @@ class WisprAccessibilityService : AccessibilityService() {
         wavRecorder = wav
         recordingActive.set(true)
 
-        // Start Gemini Live stream if selected
-        if (useGeminiCloud && settings.geminiCloudMode == GeminiCloudMode.LIVE_STREAM) {
+        val useGeminiLive = useGeminiCloud && settings.geminiCloudMode == GeminiCloudMode.LIVE_STREAM
+        pauseSegmenter = if (isOnPauseMode && !useGeminiLive) {
+            PauseSegmenter(sampleRate = SAMPLE_RATE, pauseDurationMs = settings.pauseDurationMs)
+        } else {
+            null
+        }
+
+        if (useGeminiLive) {
             geminiSession = GeminiLiveClient.startStream(
                 apiKey = settings.geminiApiKey,
                 model = settings.geminiLiveModel,
@@ -844,14 +940,37 @@ class WisprAccessibilityService : AccessibilityService() {
                         mainHandler.post { renderLiveTranscript(committed, interim) }
                     }
 
+                    override fun onSegmentCommitted(newSegment: String) {
+                        if (sessionGen.get() != gen) return
+                        if (isOnPauseMode && newSegment.isNotBlank()) {
+                            synchronized(continuousLock) {
+                                continuousInsertedSegments.add(newSegment)
+                                continuousRawSegments.add(newSegment)
+                            }
+                            mainHandler.post {
+                                if (sessionGen.get() == gen) {
+                                    insertTextIntoFocusedField(newSegment)
+                                }
+                            }
+                        }
+                    }
+
                     override fun onFinalized(fullText: String) {
                         if (sessionGen.get() != gen) return
-                        handleRawTranscriptReady(
-                            gen = gen,
-                            rawText = fullText,
-                            engineLabel = "Gemini Live",
-                            alreadySmartFormatted = settings.geminiSmartTranscription,
-                        )
+                        if (isOnPauseMode) {
+                            finalizeContinuousSession(
+                                gen = gen,
+                                engineLabel = "Gemini Live",
+                                trailingUninserted = computeTrailingDelta(fullText),
+                            )
+                        } else {
+                            handleRawTranscriptReady(
+                                gen = gen,
+                                rawText = fullText,
+                                engineLabel = "Gemini Live",
+                                alreadySmartFormatted = settings.geminiSmartTranscription,
+                            )
+                        }
                     }
 
                     override fun onError(message: String, partialCommitted: String) {
@@ -882,6 +1001,9 @@ class WisprAccessibilityService : AccessibilityService() {
                     if (!streamErrorDuringRecording) {
                         geminiSession?.sendPcm(buf, read)
                     }
+                    pauseSegmenter?.feed(buf, read)?.let { segmentPcm ->
+                        enqueueContinuousSegment(gen, segmentPcm, settings)
+                    }
                     val level = WavCodec.computeNormalizedLevel(buf, read)
                     mainHandler.post { waveformView?.updateLevel(level) }
                 }
@@ -899,7 +1021,11 @@ class WisprAccessibilityService : AccessibilityService() {
         audioRecord = null
 
         val bytesRecorded = wavRecorder?.finish() ?: 0L
-        if (bytesRecorded < SAMPLE_RATE / 4) { // < ~0.125 s
+        val settings = activeSettingsSnapshot
+        val isOnPauseMode = settings.insertionTimingMode == InsertionTimingMode.ON_PAUSE
+        val hasAlreadyInserted = synchronized(continuousLock) { continuousInsertedSegments.isNotEmpty() }
+
+        if (bytesRecorded < SAMPLE_RATE / 4 && !hasAlreadyInserted) {
             cancelCurrentSession(silent = true)
             return
         }
@@ -908,17 +1034,31 @@ class WisprAccessibilityService : AccessibilityService() {
         updateBubbleAppearance(SessionState.PROCESSING)
         waveformView?.reset()
         mainHandler.post {
-            capsuleStatus?.text = "Transcribiendo…"
+            capsuleStatus?.text = if (isOnPauseMode) "Finalizando…" else "Transcribiendo…"
             capsuleDot?.background = circleDrawable(COLOR_ACCENT)
             capsuleDoneBtn?.visibility = View.GONE
             waveformView?.visibility = View.GONE
         }
 
-        val settings = activeSettingsSnapshot
         val useGeminiCloud = settings.transcriptionMode == TranscriptionMode.GEMINI_CLOUD && settings.geminiApiKey.isNotBlank()
+        val useGeminiLive = useGeminiCloud && settings.geminiCloudMode == GeminiCloudMode.LIVE_STREAM
+
+        if (isOnPauseMode && !useGeminiLive) {
+            val tailPcm = pauseSegmenter?.flushRemaining()
+            pauseSegmenter = null
+            if (tailPcm != null && tailPcm.isNotEmpty()) {
+                enqueueContinuousSegment(gen, tailPcm, settings)
+            }
+            val label = if (useGeminiCloud) "Gemini" else "Local"
+            segmentExecutor.execute {
+                if (sessionGen.get() != gen) return@execute
+                finalizeContinuousSession(gen = gen, engineLabel = label, trailingUninserted = null)
+            }
+            return
+        }
 
         when {
-            useGeminiCloud && settings.geminiCloudMode == GeminiCloudMode.LIVE_STREAM && !streamErrorDuringRecording && geminiSession != null -> {
+            useGeminiLive && !streamErrorDuringRecording && geminiSession != null -> {
                 geminiSession?.finish()
             }
             useGeminiCloud && settings.geminiCloudMode == GeminiCloudMode.BATCH_REST -> {
@@ -932,6 +1072,176 @@ class WisprAccessibilityService : AccessibilityService() {
             }
         }
     }
+
+    // --- Continuous On-Pause Segment Worker ---
+
+    private fun enqueueContinuousSegment(gen: Long, segmentPcm: ByteArray, settings: WisprSettings) {
+        segmentExecutor.execute {
+            if (sessionGen.get() != gen) return@execute
+            val useGeminiRest = settings.transcriptionMode == TranscriptionMode.GEMINI_CLOUD &&
+                settings.geminiApiKey.isNotBlank()
+
+            val rawText = if (useGeminiRest) {
+                transcribePcmSyncViaGeminiRest(segmentPcm, settings)
+                    ?: if (settings.autoFallbackToLocal) transcribePcmSyncLocally(segmentPcm, settings) else ""
+            } else {
+                transcribePcmSyncLocally(segmentPcm, settings)
+            }.trim()
+
+            if (sessionGen.get() != gen || rawText.isEmpty()) return@execute
+
+            val finalPiece = if (settings.enableGeminiPolish &&
+                settings.polishStyle != PolishStyle.VERBATIM &&
+                settings.geminiApiKey.isNotBlank() &&
+                !useGeminiRest
+            ) {
+                polishSyncWithGemini(rawText, settings) ?: rawText
+            } else {
+                rawText
+            }
+
+            if (sessionGen.get() != gen) return@execute
+
+            val previewAll = synchronized(continuousLock) {
+                continuousRawSegments.add(rawText)
+                continuousInsertedSegments.add(finalPiece)
+                continuousInsertedSegments.joinToString(" ")
+            }
+
+            mainHandler.post {
+                if (sessionGen.get() != gen) return@post
+                insertTextIntoFocusedField(finalPiece)
+                renderLiveTranscript(previewAll, "")
+            }
+        }
+    }
+
+    private fun computeTrailingDelta(fullText: String): String? {
+        val cleanFull = fullText.trim()
+        if (cleanFull.isEmpty()) return null
+        val already = synchronized(continuousLock) { continuousInsertedSegments.joinToString(" ").trim() }
+        if (already.isEmpty()) return cleanFull
+        if (cleanFull.equals(already, ignoreCase = true)) return null
+        if (cleanFull.startsWith(already)) {
+            return cleanFull.substring(already.length).trim().takeIf { it.isNotEmpty() }
+        }
+        return null
+    }
+
+    private fun finalizeContinuousSession(gen: Long, engineLabel: String, trailingUninserted: String?) {
+        if (sessionGen.get() != gen) return
+        val settings = activeSettingsSnapshot
+
+        if (!trailingUninserted.isNullOrBlank()) {
+            synchronized(continuousLock) {
+                continuousInsertedSegments.add(trailingUninserted)
+                continuousRawSegments.add(trailingUninserted)
+            }
+        }
+
+        val combinedFinal = synchronized(continuousLock) { continuousInsertedSegments.joinToString(" ").trim() }
+        val combinedRaw = synchronized(continuousLock) { continuousRawSegments.joinToString(" ").trim() }
+
+        if (combinedFinal.isEmpty()) {
+            failAndReset("No se reconoció voz")
+            return
+        }
+
+        DictationHistory.add(
+            this,
+            DictationEntry(
+                finalText = combinedFinal,
+                rawText = combinedRaw.ifEmpty { combinedFinal },
+                engineLabel = "$engineLabel (continuo)",
+                languageCode = settings.language.code,
+                polished = combinedFinal != combinedRaw,
+            ),
+        )
+
+        mainHandler.post {
+            if (sessionGen.get() != gen) return@post
+            if (!trailingUninserted.isNullOrBlank()) {
+                insertTextIntoFocusedField(trailingUninserted)
+            }
+            if (settings.alwaysCopyToClipboard) {
+                copyToClipboard(combinedFinal)
+            }
+            resetToIdle()
+            val msg = if (settings.alwaysCopyToClipboard) "✓ Dictado completo (copiado)" else "✓ Dictado completado"
+            showToastPill(msg, showUndo = false)
+        }
+    }
+
+    private fun transcribePcmSyncLocally(pcm: ByteArray, settings: WisprSettings): String {
+        val samples = WavCodec.pcm16ToFloatArray(pcm)
+        if (samples.isEmpty()) return ""
+        val engine = getOrLoadLocalEngine(settings) ?: return ""
+        return engine.transcribe(samples, SAMPLE_RATE).trim()
+    }
+
+    private fun transcribePcmSyncViaGeminiRest(pcm: ByteArray, settings: WisprSettings): String? {
+        val wavBytes = ByteArrayOutputStream(WavCodec.WAV_HEADER_BYTES + pcm.size).apply {
+            write(WavCodec.buildHeader(pcm.size, SAMPLE_RATE))
+            write(pcm)
+        }.toByteArray()
+
+        val latch = CountDownLatch(1)
+        var textOut: String? = null
+        val call = GeminiLiveClient.transcribeWavRest(
+            wavBytes = wavBytes,
+            apiKey = settings.geminiApiKey,
+            model = settings.geminiRestModel,
+            language = settings.language,
+            smartMode = settings.geminiSmartTranscription,
+            customVocabulary = settings.parsedVocabulary(),
+        ) { res ->
+            textOut = res.text?.trim()
+            latch.countDown()
+        }
+        activeHttpCall = call
+        latch.await(25, TimeUnit.SECONDS)
+        return textOut
+    }
+
+    private fun polishSyncWithGemini(rawText: String, settings: WisprSettings): String? {
+        val latch = CountDownLatch(1)
+        var polishedOut: String? = null
+        val call = GeminiPostProcessor.polish(
+            rawText = rawText,
+            apiKey = settings.geminiApiKey,
+            style = settings.polishStyle,
+            language = settings.language,
+            model = settings.geminiRestModel,
+            context = activeScreenContext,
+            vocabulary = settings.parsedVocabulary(),
+        ) { res ->
+            polishedOut = res.text?.trim()
+            latch.countDown()
+        }
+        activeHttpCall = call
+        latch.await(12, TimeUnit.SECONDS)
+        return polishedOut
+    }
+
+    private fun getOrLoadLocalEngine(settings: WisprSettings): LocalTranscriber? =
+        synchronized(localModelLock) {
+            val targetModel = LocalTranscriber.resolveActiveModel(this, settings.selectedLocalModelId)
+            if (targetModel == null) {
+                null
+            } else {
+                val cur = localTranscriber
+                if (cur == null ||
+                    cur.modelArchive != targetModel.archive ||
+                    (targetModel.supportsExplicitLanguage && cur.language != settings.language)
+                ) {
+                    cur?.release()
+                    localTranscriber = LocalTranscriber.create(this, targetModel, settings.language)
+                }
+                localTranscriber
+            }
+        }
+
+    // --- On-Stop (Batch) Flow ---
 
     private fun transcribeViaGeminiRest(gen: Long, settings: WisprSettings) {
         val wavFile = wavRecorder?.file ?: run {
@@ -998,24 +1308,7 @@ class WisprAccessibilityService : AccessibilityService() {
                 return@thread
             }
 
-            // Ensure model is loaded with the current language
-            val engine = synchronized(localModelLock) {
-                val targetModel = LocalTranscriber.resolveActiveModel(this, settings.selectedLocalModelId)
-                if (targetModel == null) {
-                    null
-                } else {
-                    val cur = localTranscriber
-                    if (cur == null ||
-                        cur.modelArchive != targetModel.archive ||
-                        (targetModel.supportsExplicitLanguage && cur.language != settings.language)
-                    ) {
-                        cur?.release()
-                        localTranscriber = LocalTranscriber.create(this, targetModel, settings.language)
-                    }
-                    localTranscriber
-                }
-            }
-
+            val engine = getOrLoadLocalEngine(settings)
             if (sessionGen.get() != gen) return@thread
             if (engine == null) {
                 failAndReset("Descarga un modelo local en la app")
@@ -1079,7 +1372,6 @@ class WisprAccessibilityService : AccessibilityService() {
             if (!res.text.isNullOrBlank()) {
                 finishWithFinalText(gen, finalText = res.text, rawText = cleanedRaw, engineLabel = "$engineLabel + Gemini", polished = true)
             } else {
-                // Gracefully insert raw text if polish fails
                 finishWithFinalText(gen, finalText = cleanedRaw, rawText = cleanedRaw, engineLabel = engineLabel, polished = false)
             }
         }
@@ -1109,12 +1401,17 @@ class WisprAccessibilityService : AccessibilityService() {
         mainHandler.post {
             if (sessionGen.get() != gen) return@post
             val inserted = insertTextIntoFocusedField(finalText)
+            if (settings.alwaysCopyToClipboard) {
+                copyToClipboard(finalText)
+            }
             lastRawUndoText = if (polished && rawText != finalText) rawText else null
             lastInsertedPolishedText = if (polished && rawText != finalText) finalText else null
 
             resetToIdle()
             val msg = when {
+                inserted && polished && settings.alwaysCopyToClipboard -> "✓ Pulido, insertado y copiado"
                 inserted && polished -> "✓ Pulido e insertado"
+                inserted && settings.alwaysCopyToClipboard -> "✓ Insertado y copiado"
                 inserted -> "✓ Insertado"
                 else -> "Copiado al portapapeles"
             }
@@ -1133,6 +1430,9 @@ class WisprAccessibilityService : AccessibilityService() {
 
         wavRecorder?.discard()
         wavRecorder = null
+
+        pauseSegmenter?.reset()
+        pauseSegmenter = null
 
         geminiSession?.cancel()
         geminiSession = null
@@ -1157,50 +1457,56 @@ class WisprAccessibilityService : AccessibilityService() {
         sessionState = SessionState.IDLE
         geminiSession = null
         activeHttpCall = null
+        pauseSegmenter = null
         updateBubbleAppearance(SessionState.IDLE)
         hideCapsule()
         evaluateFocusVisibility()
     }
 
-    // --- Reliable Cross-App Text Insertion ---
+    // --- Reliable Cross-App Text Insertion (with WhatsApp hint-text protection) ---
 
     private fun insertTextIntoFocusedField(textToInsert: String): Boolean {
+        val cleanText = textToInsert.trim()
+        if (cleanText.isEmpty()) return false
+
         val target = resolveEditableTarget()
         if (target == null) {
-            copyToClipboard(textToInsert)
+            copyToClipboard(cleanText)
             return false
         }
 
         val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText
-        val existing = if (showingHint) "" else (target.text?.toString() ?: "")
-        val rawSelStart = target.textSelectionStart
-        val rawSelEnd = target.textSelectionEnd
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) target.hintText?.toString() else null
+        val existing = TextInsertionHelper.resolveExistingText(
+            rawText = target.text?.toString(),
+            hintText = hint,
+            isShowingHintText = showingHint,
+            selectionStart = target.textSelectionStart,
+            selectionEnd = target.textSelectionEnd,
+        )
 
-        val selStart = if (rawSelStart in 0..existing.length) rawSelStart else existing.length
-        val selEnd = if (rawSelEnd in selStart..existing.length) rawSelEnd else selStart
-
-        val before = existing.substring(0, selStart)
-        val after = existing.substring(selEnd)
-        val needsLeadingSpace = before.isNotEmpty() && !before.last().isWhitespace() && !textToInsert.first().isWhitespace()
-        val insertedPiece = if (needsLeadingSpace) " $textToInsert" else textToInsert
-        val combined = before + insertedPiece + after
-        val newCursor = before.length + insertedPiece.length
+        val plan = TextInsertionHelper.buildInsertPlan(
+            existingText = existing,
+            rawSelectionStart = target.textSelectionStart,
+            rawSelectionEnd = target.textSelectionEnd,
+            textToInsert = cleanText,
+        )
 
         val setArgs = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, plan.newText)
         }
         val setOk = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
         if (setOk) {
             val selArgs = Bundle().apply {
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newCursor)
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newCursor)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, plan.newCursorPos)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, plan.newCursorPos)
             }
             target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
             return true
         }
 
         // Fallback: copy to clipboard and attempt ACTION_PASTE
-        copyToClipboard(textToInsert)
+        copyToClipboard(cleanText)
         return target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
     }
 
@@ -1220,6 +1526,9 @@ class WisprAccessibilityService : AccessibilityService() {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, replaced)
             }
             target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (AppSettings.current(this).alwaysCopyToClipboard) {
+                copyToClipboard(raw)
+            }
             showToastPill("Restaurado original", showUndo = false)
         }
     }
@@ -1249,24 +1558,29 @@ class WisprAccessibilityService : AccessibilityService() {
     // --- UI Helpers ---
 
     private fun updateBubbleAppearance(state: SessionState) {
+        val settings = AppSettings.current(this)
+        val iconRes = iconResFor(settings.bubbleIconStyle)
         when (state) {
             SessionState.IDLE -> {
                 micCircle?.background = circleDrawable(COLOR_BG_IDLE, strokeColor = 0x33FFFFFF)
-                micCircle?.setImageResource(R.drawable.ic_mic)
+                micCircle?.setImageResource(iconRes)
                 micSpinner?.visibility = View.GONE
                 langBadge?.visibility = View.VISIBLE
+                if (bubbleVisible) bubbleContainer?.alpha = settings.bubbleAlpha
             }
             SessionState.RECORDING -> {
                 micCircle?.background = circleDrawable(COLOR_BG_RECORDING, strokeColor = 0x66FFFFFF)
-                micCircle?.setImageResource(R.drawable.ic_mic)
+                micCircle?.setImageResource(iconRes)
                 micSpinner?.visibility = View.GONE
                 langBadge?.visibility = View.GONE
+                bubbleContainer?.alpha = 1f
             }
             SessionState.PROCESSING -> {
                 micCircle?.background = circleDrawable(COLOR_BG_BUSY, strokeColor = 0x44FFFFFF)
                 micCircle?.setImageDrawable(null)
                 micSpinner?.visibility = View.VISIBLE
                 langBadge?.visibility = View.GONE
+                bubbleContainer?.alpha = 1f
             }
         }
     }

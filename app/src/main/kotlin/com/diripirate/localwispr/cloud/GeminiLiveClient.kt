@@ -54,6 +54,7 @@ object GeminiLiveClient {
     interface StreamListener {
         fun onReady() {}
         fun onTranscriptUpdate(committed: String, interim: String)
+        fun onSegmentCommitted(newSegment: String) {}
         fun onFinalized(fullText: String)
         fun onError(message: String, partialCommitted: String)
     }
@@ -268,6 +269,7 @@ object GeminiLiveClient {
             val events = parseServerMessage(raw)
             var readyCallback = false
             var updatePair: Pair<String, String>? = null
+            var committedDelta: String? = null
             var finalizedText: String? = null
             var errorPair: Pair<String, String>? = null
 
@@ -296,9 +298,17 @@ object GeminiLiveClient {
                             if (clean.isNotEmpty()) {
                                 if (smartMode) {
                                     // Per Gemini Live SMART mode spec, inputTranscription returns the cumulative text so far.
+                                    val prev = cumulativeSmartText
                                     cumulativeSmartText = clean
+                                    val delta = when {
+                                        prev.isEmpty() -> clean
+                                        clean.startsWith(prev) -> clean.substring(prev.length).trim()
+                                        else -> ""
+                                    }
+                                    if (delta.isNotEmpty()) committedDelta = delta
                                 } else {
                                     committedSegments.add(clean)
+                                    committedDelta = clean
                                 }
                             }
                             interimText = ""
@@ -328,6 +338,7 @@ object GeminiLiveClient {
 
             if (readyCallback) listener.onReady()
             updatePair?.let { (c, i) -> listener.onTranscriptUpdate(c, i) }
+            committedDelta?.let { listener.onSegmentCommitted(it) }
             finalizedText?.let { listener.onFinalized(it) }
             errorPair?.let { (msg, partial) -> listener.onError(msg, partial) }
         }

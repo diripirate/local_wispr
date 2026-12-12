@@ -64,6 +64,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -78,6 +80,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -94,10 +97,12 @@ import com.diripirate.localwispr.asr.LocalTranscriber
 import com.diripirate.localwispr.asr.ModelCatalog
 import com.diripirate.localwispr.asr.ModelDownloader
 import com.diripirate.localwispr.data.AppSettings
+import com.diripirate.localwispr.data.BubbleIconStyle
 import com.diripirate.localwispr.data.DictationEntry
 import com.diripirate.localwispr.data.DictationHistory
 import com.diripirate.localwispr.data.DictationLanguage
 import com.diripirate.localwispr.data.GeminiCloudMode
+import com.diripirate.localwispr.data.InsertionTimingMode
 import com.diripirate.localwispr.data.PolishStyle
 import com.diripirate.localwispr.data.TranscriptionMode
 import com.diripirate.localwispr.data.WisprSettings
@@ -107,6 +112,7 @@ import com.diripirate.localwispr.ui.theme.WisprColors
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private val micGrantedState = mutableStateOf(false)
@@ -783,23 +789,236 @@ private fun SettingsTab(
             Text("Ajustes", style = MaterialTheme.typography.headlineSmall)
         }
 
-        // Floating Bubble Behavior
+        // Floating Bubble Behavior & Appearance
         item {
             WisprCard {
-                Text("Burbuja flotante", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Burbuja flotante", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Personaliza visibilidad, icono, tamaño y transparencia.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    // Live bubble preview
+                    Box(
+                        modifier = Modifier
+                            .size((settings.bubbleSizeDp + 10).dp)
+                            .alpha(settings.bubbleAlpha),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color(0xEB131620),
+                            border = BorderStroke(1.5.dp, Color(0x33FFFFFF)),
+                            modifier = Modifier.size(settings.bubbleSizeDp.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    painter = painterResource(
+                                        if (settings.bubbleIconStyle == BubbleIconStyle.MICROPHONE) {
+                                            R.drawable.ic_mic
+                                        } else {
+                                            R.drawable.ic_wave
+                                        },
+                                    ),
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size((settings.bubbleSizeDp * 0.5f).dp),
+                                )
+                            }
+                        }
+                        Surface(
+                            color = WisprColors.Primary,
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, WisprColors.Background),
+                            modifier = Modifier.align(Alignment.BottomEnd),
+                        ) {
+                            Text(
+                                text = settings.language.shortBadge,
+                                color = Color.White,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
                 SwitchSettingRow(
                     title = "Mostrar solo al escribir",
                     subtitle = "La burbuja aparece únicamente al tocar un campo de texto y se oculta al salir.",
                     checked = settings.showOnlyWhenEditing,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(showOnlyWhenEditing = v) } },
                 )
+
                 HorizontalDivider(color = WisprColors.Border, modifier = Modifier.padding(vertical = 10.dp))
+                Text("Icono del botón", style = MaterialTheme.typography.labelMedium, color = WisprColors.TextSecondary)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BubbleIconStyle.entries.forEach { style ->
+                        val selected = settings.bubbleIconStyle == style
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onUpdateSettings { it.copy(bubbleIconStyle = style) } },
+                            leadingIcon = {
+                                Icon(
+                                    painter = painterResource(
+                                        if (style == BubbleIconStyle.MICROPHONE) R.drawable.ic_mic else R.drawable.ic_wave,
+                                    ),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            label = { Text(style.label, fontSize = 13.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = WisprColors.Primary,
+                                selectedLabelColor = Color.White,
+                                selectedLeadingIconColor = Color.White,
+                                containerColor = WisprColors.SurfaceElevated,
+                                labelColor = WisprColors.TextPrimary,
+                                iconColor = WisprColors.TextSecondary,
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = WisprColors.Border,
+                                selectedBorderColor = WisprColors.Primary,
+                            ),
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Tamaño del botón", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text("${settings.bubbleSizeDp} dp", style = MaterialTheme.typography.bodySmall, color = WisprColors.PrimarySoft)
+                }
+                Slider(
+                    value = settings.bubbleSizeDp.toFloat(),
+                    onValueChange = { v -> onUpdateSettings { it.copy(bubbleSizeDp = v.roundToInt()) } },
+                    valueRange = WisprSettings.MIN_BUBBLE_SIZE_DP.toFloat()..WisprSettings.MAX_BUBBLE_SIZE_DP.toFloat(),
+                    colors = SliderDefaults.colors(
+                        thumbColor = WisprColors.Primary,
+                        activeTrackColor = WisprColors.Primary,
+                        inactiveTrackColor = WisprColors.SurfaceElevated,
+                    ),
+                )
+
+                val opacityPct = (settings.bubbleAlpha * 100f).roundToInt()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Opacidad (transparencia)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text("$opacityPct%", style = MaterialTheme.typography.bodySmall, color = WisprColors.PrimarySoft)
+                }
+                Slider(
+                    value = settings.bubbleAlpha,
+                    onValueChange = { v -> onUpdateSettings { it.copy(bubbleAlpha = v) } },
+                    valueRange = WisprSettings.MIN_BUBBLE_ALPHA..WisprSettings.MAX_BUBBLE_ALPHA,
+                    colors = SliderDefaults.colors(
+                        thumbColor = WisprColors.Primary,
+                        activeTrackColor = WisprColors.Primary,
+                        inactiveTrackColor = WisprColors.SurfaceElevated,
+                    ),
+                )
+
+                HorizontalDivider(color = WisprColors.Border, modifier = Modifier.padding(vertical = 8.dp))
                 SwitchSettingRow(
                     title = "Vibración háptica",
                     subtitle = "Toque sutil al iniciar y finalizar el dictado.",
                     checked = settings.hapticFeedback,
                     onCheckedChange = { v -> onUpdateSettings { it.copy(hapticFeedback = v) } },
+                )
+            }
+        }
+
+        // Dictation Insertion Timing & Clipboard
+        item {
+            WisprCard {
+                Text("Escritura y portapapeles", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Elige cuándo se aplica el texto dictado y si deseas copiarlo siempre al portapapeles.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(Modifier.height(10.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    InsertionTimingMode.entries.forEach { mode ->
+                        val selected = settings.insertionTimingMode == mode
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onUpdateSettings { it.copy(insertionTimingMode = mode) } },
+                            label = { Text(mode.label, fontSize = 13.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = WisprColors.Primary,
+                                selectedLabelColor = Color.White,
+                                containerColor = WisprColors.SurfaceElevated,
+                                labelColor = WisprColors.TextPrimary,
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = WisprColors.Border,
+                                selectedBorderColor = WisprColors.Primary,
+                            ),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(settings.insertionTimingMode.description, style = MaterialTheme.typography.bodySmall)
+
+                if (settings.insertionTimingMode == InsertionTimingMode.ON_PAUSE) {
+                    Spacer(Modifier.height(10.dp))
+                    Text("Duración de pausa para escribir", style = MaterialTheme.typography.labelMedium, color = WisprColors.TextSecondary)
+                    Spacer(Modifier.height(6.dp))
+                    val pauseOptions = listOf(800 to "Corta (0,8 s)", 1200 to "Normal (1,2 s)", 1800 to "Larga (1,8 s)")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        pauseOptions.forEach { (ms, label) ->
+                            val selected = settings.pauseDurationMs == ms
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onUpdateSettings { it.copy(pauseDurationMs = ms) } },
+                                label = { Text(label, fontSize = 12.5.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = WisprColors.Primary,
+                                    selectedLabelColor = Color.White,
+                                    containerColor = WisprColors.SurfaceElevated,
+                                    labelColor = WisprColors.TextPrimary,
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = WisprColors.Border,
+                                    selectedBorderColor = WisprColors.Primary,
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = WisprColors.Border, modifier = Modifier.padding(vertical = 10.dp))
+                SwitchSettingRow(
+                    title = "Copiar todo al portapapeles",
+                    subtitle = "Copia automáticamente cada transcripción al portapapeles además de insertarla en el recuadro.",
+                    checked = settings.alwaysCopyToClipboard,
+                    onCheckedChange = { v -> onUpdateSettings { it.copy(alwaysCopyToClipboard = v) } },
                 )
             }
         }

@@ -70,7 +70,20 @@ object ScreenContextCapture {
 
     internal fun extractTextBeforeCursor(focusedNode: AccessibilityNodeInfo?): String {
         if (focusedNode == null || focusedNode.isPassword) return ""
-        val full = focusedNode.text?.toString() ?: return ""
+        val hint = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            focusedNode.hintText?.toString()
+        } else {
+            null
+        }
+        val showingHint = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+            focusedNode.isShowingHintText
+        val full = TextInsertionHelper.resolveExistingText(
+            rawText = focusedNode.text?.toString(),
+            hintText = hint,
+            isShowingHintText = showingHint,
+            selectionStart = focusedNode.textSelectionStart,
+            selectionEnd = focusedNode.textSelectionEnd,
+        )
         if (full.isEmpty()) return ""
         val selStart = focusedNode.textSelectionStart
         val end = if (selStart in 0..full.length) selStart else full.length

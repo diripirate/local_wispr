@@ -26,6 +26,34 @@ enum class GeminiCloudMode(val id: String) {
     }
 }
 
+enum class BubbleIconStyle(val id: String, val label: String) {
+    MICROPHONE("mic", "Micrófono"),
+    APP_LOGO("logo", "Logo de la app");
+
+    companion object {
+        fun fromId(id: String?): BubbleIconStyle =
+            entries.firstOrNull { it.id == id } ?: MICROPHONE
+    }
+}
+
+enum class InsertionTimingMode(val id: String, val label: String, val description: String) {
+    ON_STOP(
+        id = "on_stop",
+        label = "Al detener el dictado",
+        description = "Inserta todo el texto junto cuando vuelves a tocar el botón o Listo ✓.",
+    ),
+    ON_PAUSE(
+        id = "on_pause",
+        label = "Al hacer pausas",
+        description = "Va escribiendo cada frase automáticamente al detectar una pausa mientras sigues hablando.",
+    );
+
+    companion object {
+        fun fromId(id: String?): InsertionTimingMode =
+            entries.firstOrNull { it.id == id } ?: ON_STOP
+    }
+}
+
 enum class PolishStyle(val id: String, val label: String, val description: String) {
     VERBATIM("verbatim", "Literal", "Sin reescritura IA; inserta la transcripción tal cual."),
     NATURAL("natural", "Natural (Wispr)", "Elimina muletillas, corrige puntuación y autocorrecciones manteniendo tu tono."),
@@ -67,6 +95,12 @@ data class WisprSettings(
     val selectedLocalModelId: String = "",
     val showOnlyWhenEditing: Boolean = true,
     val hapticFeedback: Boolean = true,
+    val alwaysCopyToClipboard: Boolean = false,
+    val bubbleSizeDp: Int = DEFAULT_BUBBLE_SIZE_DP,
+    val bubbleAlpha: Float = DEFAULT_BUBBLE_ALPHA,
+    val bubbleIconStyle: BubbleIconStyle = BubbleIconStyle.MICROPHONE,
+    val insertionTimingMode: InsertionTimingMode = InsertionTimingMode.ON_STOP,
+    val pauseDurationMs: Int = DEFAULT_PAUSE_DURATION_MS,
     val geminiApiKey: String = "",
     val geminiCloudMode: GeminiCloudMode = GeminiCloudMode.LIVE_STREAM,
     val geminiLiveModel: String = DEFAULT_GEMINI_LIVE_MODEL,
@@ -90,6 +124,13 @@ data class WisprSettings(
     companion object {
         const val DEFAULT_GEMINI_LIVE_MODEL = "gemini-transcribe-live-1"
         const val DEFAULT_GEMINI_REST_MODEL = "gemini-3.5-flash-lite"
+        const val DEFAULT_BUBBLE_SIZE_DP = 48
+        const val MIN_BUBBLE_SIZE_DP = 36
+        const val MAX_BUBBLE_SIZE_DP = 72
+        const val DEFAULT_BUBBLE_ALPHA = 0.92f
+        const val MIN_BUBBLE_ALPHA = 0.25f
+        const val MAX_BUBBLE_ALPHA = 1.0f
+        const val DEFAULT_PAUSE_DURATION_MS = 1200
     }
 }
 
@@ -101,6 +142,12 @@ object AppSettings {
     private const val KEY_LOCAL_MODEL = "selected_local_model"
     private const val KEY_SHOW_ONLY_EDITING = "show_only_when_editing"
     private const val KEY_HAPTIC = "haptic_feedback"
+    private const val KEY_ALWAYS_CLIPBOARD = "always_copy_clipboard"
+    private const val KEY_BUBBLE_SIZE_DP = "bubble_size_dp"
+    private const val KEY_BUBBLE_ALPHA = "bubble_alpha"
+    private const val KEY_BUBBLE_ICON = "bubble_icon_style"
+    private const val KEY_INSERTION_TIMING = "insertion_timing_mode"
+    private const val KEY_PAUSE_DURATION_MS = "pause_duration_ms"
     private const val KEY_GEMINI_API_KEY = "gemini_api_key"
     private const val KEY_GEMINI_CLOUD_MODE = "gemini_cloud_mode"
     private const val KEY_GEMINI_LIVE_MODEL = "gemini_live_model"
@@ -131,6 +178,15 @@ object AppSettings {
             selectedLocalModelId = p.getString(KEY_LOCAL_MODEL, "") ?: "",
             showOnlyWhenEditing = p.getBoolean(KEY_SHOW_ONLY_EDITING, true),
             hapticFeedback = p.getBoolean(KEY_HAPTIC, true),
+            alwaysCopyToClipboard = p.getBoolean(KEY_ALWAYS_CLIPBOARD, false),
+            bubbleSizeDp = p.getInt(KEY_BUBBLE_SIZE_DP, WisprSettings.DEFAULT_BUBBLE_SIZE_DP)
+                .coerceIn(WisprSettings.MIN_BUBBLE_SIZE_DP, WisprSettings.MAX_BUBBLE_SIZE_DP),
+            bubbleAlpha = p.getFloat(KEY_BUBBLE_ALPHA, WisprSettings.DEFAULT_BUBBLE_ALPHA)
+                .coerceIn(WisprSettings.MIN_BUBBLE_ALPHA, WisprSettings.MAX_BUBBLE_ALPHA),
+            bubbleIconStyle = BubbleIconStyle.fromId(p.getString(KEY_BUBBLE_ICON, BubbleIconStyle.MICROPHONE.id)),
+            insertionTimingMode = InsertionTimingMode.fromId(p.getString(KEY_INSERTION_TIMING, InsertionTimingMode.ON_STOP.id)),
+            pauseDurationMs = p.getInt(KEY_PAUSE_DURATION_MS, WisprSettings.DEFAULT_PAUSE_DURATION_MS)
+                .coerceIn(600, 2500),
             geminiApiKey = p.getString(KEY_GEMINI_API_KEY, "") ?: "",
             geminiCloudMode = GeminiCloudMode.fromId(p.getString(KEY_GEMINI_CLOUD_MODE, GeminiCloudMode.LIVE_STREAM.id)),
             geminiLiveModel = p.getString(KEY_GEMINI_LIVE_MODEL, WisprSettings.DEFAULT_GEMINI_LIVE_MODEL)
@@ -161,26 +217,38 @@ object AppSettings {
     }
 
     fun save(ctx: Context, settings: WisprSettings) {
-        _state.value = settings
+        val clamped = settings.copy(
+            bubbleSizeDp = settings.bubbleSizeDp.coerceIn(WisprSettings.MIN_BUBBLE_SIZE_DP, WisprSettings.MAX_BUBBLE_SIZE_DP),
+            bubbleAlpha = settings.bubbleAlpha.coerceIn(WisprSettings.MIN_BUBBLE_ALPHA, WisprSettings.MAX_BUBBLE_ALPHA),
+            pauseDurationMs = settings.pauseDurationMs.coerceIn(600, 2500),
+            bubbleYFraction = settings.bubbleYFraction.coerceIn(0.12f, 0.88f),
+        )
+        _state.value = clamped
         initialized = true
         prefs(ctx).edit()
-            .putString(KEY_MODE, settings.transcriptionMode.id)
-            .putString(KEY_LANGUAGE, settings.language.code)
-            .putString(KEY_LOCAL_MODEL, settings.selectedLocalModelId)
-            .putBoolean(KEY_SHOW_ONLY_EDITING, settings.showOnlyWhenEditing)
-            .putBoolean(KEY_HAPTIC, settings.hapticFeedback)
-            .putString(KEY_GEMINI_API_KEY, settings.geminiApiKey.trim())
-            .putString(KEY_GEMINI_CLOUD_MODE, settings.geminiCloudMode.id)
-            .putString(KEY_GEMINI_LIVE_MODEL, settings.geminiLiveModel.trim().ifBlank { WisprSettings.DEFAULT_GEMINI_LIVE_MODEL })
-            .putString(KEY_GEMINI_REST_MODEL, settings.geminiRestModel.trim().ifBlank { WisprSettings.DEFAULT_GEMINI_REST_MODEL })
-            .putBoolean(KEY_GEMINI_SMART, settings.geminiSmartTranscription)
-            .putBoolean(KEY_ENABLE_POLISH, settings.enableGeminiPolish)
-            .putString(KEY_POLISH_STYLE, settings.polishStyle.id)
-            .putBoolean(KEY_SCREEN_CONTEXT, settings.useScreenContext)
-            .putString(KEY_CUSTOM_VOCAB, settings.customVocabulary)
-            .putBoolean(KEY_AUTO_FALLBACK, settings.autoFallbackToLocal)
-            .putBoolean(KEY_BUBBLE_RIGHT, settings.bubbleOnRightEdge)
-            .putFloat(KEY_BUBBLE_Y, settings.bubbleYFraction.coerceIn(0.12f, 0.88f))
+            .putString(KEY_MODE, clamped.transcriptionMode.id)
+            .putString(KEY_LANGUAGE, clamped.language.code)
+            .putString(KEY_LOCAL_MODEL, clamped.selectedLocalModelId)
+            .putBoolean(KEY_SHOW_ONLY_EDITING, clamped.showOnlyWhenEditing)
+            .putBoolean(KEY_HAPTIC, clamped.hapticFeedback)
+            .putBoolean(KEY_ALWAYS_CLIPBOARD, clamped.alwaysCopyToClipboard)
+            .putInt(KEY_BUBBLE_SIZE_DP, clamped.bubbleSizeDp)
+            .putFloat(KEY_BUBBLE_ALPHA, clamped.bubbleAlpha)
+            .putString(KEY_BUBBLE_ICON, clamped.bubbleIconStyle.id)
+            .putString(KEY_INSERTION_TIMING, clamped.insertionTimingMode.id)
+            .putInt(KEY_PAUSE_DURATION_MS, clamped.pauseDurationMs)
+            .putString(KEY_GEMINI_API_KEY, clamped.geminiApiKey.trim())
+            .putString(KEY_GEMINI_CLOUD_MODE, clamped.geminiCloudMode.id)
+            .putString(KEY_GEMINI_LIVE_MODEL, clamped.geminiLiveModel.trim().ifBlank { WisprSettings.DEFAULT_GEMINI_LIVE_MODEL })
+            .putString(KEY_GEMINI_REST_MODEL, clamped.geminiRestModel.trim().ifBlank { WisprSettings.DEFAULT_GEMINI_REST_MODEL })
+            .putBoolean(KEY_GEMINI_SMART, clamped.geminiSmartTranscription)
+            .putBoolean(KEY_ENABLE_POLISH, clamped.enableGeminiPolish)
+            .putString(KEY_POLISH_STYLE, clamped.polishStyle.id)
+            .putBoolean(KEY_SCREEN_CONTEXT, clamped.useScreenContext)
+            .putString(KEY_CUSTOM_VOCAB, clamped.customVocabulary)
+            .putBoolean(KEY_AUTO_FALLBACK, clamped.autoFallbackToLocal)
+            .putBoolean(KEY_BUBBLE_RIGHT, clamped.bubbleOnRightEdge)
+            .putFloat(KEY_BUBBLE_Y, clamped.bubbleYFraction)
             .apply()
     }
 }
