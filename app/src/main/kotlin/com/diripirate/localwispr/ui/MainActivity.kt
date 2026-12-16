@@ -72,6 +72,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -82,10 +83,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -111,6 +115,7 @@ import com.diripirate.localwispr.data.PolishStyle
 import com.diripirate.localwispr.data.TranscriptionMode
 import com.diripirate.localwispr.data.WisprSettings
 import com.diripirate.localwispr.data.WritingStyle
+import com.diripirate.localwispr.service.TextInsertionHelper
 import com.diripirate.localwispr.service.WisprAccessibilityService
 import com.diripirate.localwispr.ui.theme.LocalWisprTheme
 import com.diripirate.localwispr.ui.theme.WisprColors
@@ -156,6 +161,11 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         refreshMicPermission()
         ModelDownloader.refreshStates(this)
+    }
+
+    override fun onPause() {
+        WisprAccessibilityService.setSandboxTarget(false)
+        super.onPause()
     }
 
     private fun refreshMicPermission() {
@@ -308,7 +318,13 @@ private fun HomeTab(
     val activeLocalModel = remember(settings.selectedLocalModelId, localModelStatus) {
         LocalTranscriber.resolveActiveModel(ctx, settings.selectedLocalModelId)
     }
-    var sandboxText by remember { mutableStateOf("") }
+    var sandboxField by remember { mutableStateOf(TextFieldValue("")) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            WisprAccessibilityService.setSandboxTarget(false)
+        }
+    }
 
     val engineReady = when (settings.transcriptionMode) {
         TranscriptionMode.LOCAL -> activeLocalModel != null
@@ -530,17 +546,50 @@ private fun HomeTab(
                 )
                 Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
-                    value = sandboxText,
-                    onValueChange = { sandboxText = it },
+                    value = sandboxField,
+                    onValueChange = { sandboxField = it },
                     placeholder = { Text("Toca aquí y dicta un mensaje…", color = WisprColors.TextSecondary) },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { focusState ->
+                            WisprAccessibilityService.setSandboxTarget(
+                                focused = focusState.isFocused,
+                                onInsert = { text ->
+                                    val cur = sandboxField
+                                    val plan = TextInsertionHelper.buildInsertPlan(
+                                        existingText = cur.text,
+                                        rawSelectionStart = cur.selection.min,
+                                        rawSelectionEnd = cur.selection.max,
+                                        textToInsert = text,
+                                    )
+                                    sandboxField = TextFieldValue(
+                                        text = plan.newText,
+                                        selection = TextRange(plan.newCursorPos),
+                                    )
+                                },
+                                onReplaceLast = { targetText, replacement ->
+                                    val cur = sandboxField
+                                    val idx = cur.text.lastIndexOf(targetText)
+                                    if (idx >= 0) {
+                                        val replaced = cur.text.substring(0, idx) +
+                                            replacement +
+                                            cur.text.substring(idx + targetText.length)
+                                        val newPos = (idx + replacement.length).coerceAtMost(replaced.length)
+                                        sandboxField = TextFieldValue(
+                                            text = replaced,
+                                            selection = TextRange(newPos),
+                                        )
+                                    }
+                                },
+                            )
+                        },
                     minLines = 2,
                     maxLines = 4,
                     shape = RoundedCornerShape(14.dp),
                     colors = textFieldColors(),
                     trailingIcon = {
-                        if (sandboxText.isNotEmpty()) {
-                            IconButton(onClick = { sandboxText = "" }) {
+                        if (sandboxField.text.isNotEmpty()) {
+                            IconButton(onClick = { sandboxField = TextFieldValue("") }) {
                                 Icon(Icons.Rounded.Close, contentDescription = "Borrar", tint = WisprColors.TextSecondary)
                             }
                         }
@@ -805,7 +854,7 @@ private fun SettingsTab(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Burbuja flotante", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Personaliza visibilidad, forma, icono, tamaño y transparencia.",
+                            "Personaliza visibilidad, forma, icono, tamaño y transparencia. Mantén pulsada ~2 s para abrir la app.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }

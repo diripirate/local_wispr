@@ -5,6 +5,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.PixelFormat
@@ -55,6 +56,7 @@ import com.diripirate.localwispr.data.PolishStyle
 import com.diripirate.localwispr.data.TranscriptionMode
 import com.diripirate.localwispr.data.WisprSettings
 import com.diripirate.localwispr.data.WritingStyle
+import com.diripirate.localwispr.ui.MainActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -75,6 +77,7 @@ class WisprAccessibilityService : AccessibilityService() {
         private const val TAG = "LocalWisprService"
         private const val SAMPLE_RATE = 16000
         private const val CHUNK_BYTES = 3200 // 100 ms of 16 kHz mono 16-bit PCM
+        private const val LONG_PRESS_OPEN_APP_MS = 1600L
 
         private const val COLOR_BG_IDLE = 0xEB131620.toInt()
         private const val COLOR_BG_RECORDING = 0xF0E11D48.toInt()
@@ -91,6 +94,15 @@ class WisprAccessibilityService : AccessibilityService() {
         var instance: WisprAccessibilityService? = null
             private set
 
+        @Volatile
+        private var sandboxFocused: Boolean = false
+
+        @Volatile
+        private var sandboxInsertHandler: ((String) -> Unit)? = null
+
+        @Volatile
+        private var sandboxReplaceHandler: ((String, String) -> Unit)? = null
+
         private val _isServiceRunning = MutableStateFlow(false)
         val isServiceRunning: StateFlow<Boolean> = _isServiceRunning.asStateFlow()
 
@@ -99,6 +111,17 @@ class WisprAccessibilityService : AccessibilityService() {
 
         fun notifySettingsChanged() {
             instance?.onSettingsUpdated()
+        }
+
+        fun setSandboxTarget(
+            focused: Boolean,
+            onInsert: ((String) -> Unit)? = null,
+            onReplaceLast: ((String, String) -> Unit)? = null,
+        ) {
+            sandboxFocused = focused
+            sandboxInsertHandler = if (focused) onInsert else null
+            sandboxReplaceHandler = if (focused) onReplaceLast else null
+            instance?.evaluateFocusVisibility()
         }
     }
 
@@ -296,7 +319,7 @@ class WisprAccessibilityService : AccessibilityService() {
     }
 
     private fun inspectCurrentFocusSignal(): FocusSignal {
-        var hasEditable = false
+        var hasEditable = sandboxFocused
         var isPassword = false
         var imeVisible = false
 
@@ -541,7 +564,19 @@ class WisprAccessibilityService : AccessibilityService() {
         var startX = 0
         var startY = 0
         var dragging = false
+        var longPressTriggered = false
         val slopPx = 10 * dp
+
+        val longPressRunnable = Runnable {
+            if (!dragging && sessionState == SessionState.IDLE) {
+                longPressTriggered = true
+                if (AppSettings.current(this).hapticFeedback) {
+                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                }
+                view.animate().scaleX(1f).scaleY(1f).setDuration(100L).start()
+                openMainActivity()
+            }
+        }
 
         view.setOnTouchListener { v, event ->
             val wrapPx = currentWrapPx.coerceAtLeast(1)
@@ -552,7 +587,12 @@ class WisprAccessibilityService : AccessibilityService() {
                     startX = params.x
                     startY = params.y
                     dragging = false
+                    longPressTriggered = false
                     v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    if (sessionState == SessionState.IDLE) {
+                        mainHandler.postDelayed(longPressRunnable, LONG_PRESS_OPEN_APP_MS)
+                    }
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -560,6 +600,7 @@ class WisprAccessibilityService : AccessibilityService() {
                     val dy = event.rawY - downRawY
                     if (!dragging && hypot(dx, dy) > slopPx) {
                         dragging = true
+                        mainHandler.removeCallbacks(longPressRunnable)
                         v.animate().scaleX(1.04f).scaleY(1.04f).setDuration(80L).start()
                     }
                     if (dragging) {
@@ -570,6 +611,7 @@ class WisprAccessibilityService : AccessibilityService() {
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
                     v.animate().scaleX(1f).scaleY(1f).setDuration(100L).start()
                     if (dragging) {
                         val snapRight = (params.x + wrapPx / 2) > (screenW / 2)
@@ -579,13 +621,28 @@ class WisprAccessibilityService : AccessibilityService() {
                         AppSettings.update(this) {
                             it.copy(bubbleOnRightEdge = snapRight, bubbleYFraction = yFrac)
                         }
-                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP && !longPressTriggered) {
                         onBubbleTapped()
                     }
                     true
                 }
                 else -> false
             }
+        }
+    }
+
+    private fun openMainActivity() {
+        try {
+            val intent = Intent(this, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                )
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to launch MainActivity: ${e.message}")
         }
     }
 
@@ -1501,6 +1558,13 @@ class WisprAccessibilityService : AccessibilityService() {
         val cleanText = textToInsert.trim()
         if (cleanText.isEmpty()) return false
 
+        // Direct in-app insertion for the Quick Test box (Compose OutlinedTextField) — never touches clipboard
+        val sandboxHandler = if (sandboxFocused) sandboxInsertHandler else null
+        if (sandboxHandler != null) {
+            sandboxHandler.invoke(cleanText)
+            return true
+        }
+
         val target = resolveEditableTarget()
         if (target == null) {
             copyToClipboard(cleanText)
@@ -1537,9 +1601,29 @@ class WisprAccessibilityService : AccessibilityService() {
             return true
         }
 
-        // Fallback: copy to clipboard and attempt ACTION_PASTE
+        // Fallback: temporary clipboard + ACTION_PASTE; restore previous clipboard if alwaysCopyToClipboard is off
+        val keepClipboard = AppSettings.current(this).alwaysCopyToClipboard
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val previousClip = if (!keepClipboard) {
+            try { cm.primaryClip } catch (_: Exception) { null }
+        } else {
+            null
+        }
         copyToClipboard(cleanText)
-        return target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        if (pasted && !keepClipboard) {
+            mainHandler.postDelayed({
+                try {
+                    if (previousClip != null) {
+                        cm.setPrimaryClip(previousClip)
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        cm.clearPrimaryClip()
+                    }
+                } catch (_: Exception) {
+                }
+            }, 300L)
+        }
+        return pasted
     }
 
     private fun undoPolishToRaw() {
@@ -1548,6 +1632,16 @@ class WisprAccessibilityService : AccessibilityService() {
         lastRawUndoText = null
         lastInsertedPolishedText = null
         hideToastPill()
+
+        val sandboxUndo = if (sandboxFocused) sandboxReplaceHandler else null
+        if (sandboxUndo != null) {
+            sandboxUndo.invoke(polished, raw)
+            if (AppSettings.current(this).alwaysCopyToClipboard) {
+                copyToClipboard(raw)
+            }
+            showToastPill("Restaurado original", showUndo = false)
+            return
+        }
 
         val target = resolveEditableTarget() ?: return
         val current = target.text?.toString() ?: return
@@ -1570,6 +1664,21 @@ class WisprAccessibilityService : AccessibilityService() {
         if (direct != null && direct.isEditable && !direct.isPassword) {
             lastFocusedEditableNode = direct
             return direct
+        }
+        try {
+            val winList = windows
+            if (winList != null) {
+                for (w in winList) {
+                    if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        val innerFocused = w.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                        if (innerFocused != null && innerFocused.isEditable && !innerFocused.isPassword) {
+                            lastFocusedEditableNode = innerFocused
+                            return innerFocused
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
         }
         val cached = lastFocusedEditableNode
         if (cached != null) {
