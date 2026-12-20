@@ -129,4 +129,23 @@ object ModelCatalog {
 
     fun findById(id: String): LocalAsrModel? = models.firstOrNull { it.id == id }
     fun findByArchive(archive: String): LocalAsrModel? = models.firstOrNull { it.archive == archive }
+
+    /**
+     * Splits catalog models into downloaded/installed models first and remaining models second,
+     * preserving the original catalog order within each group. When a model is deleted it
+     * automatically returns to its original position in the non-downloaded list.
+     */
+    fun partitionByInstalled(
+        downloadStates: Map<String, DownloadState>,
+    ): Pair<List<LocalAsrModel>, List<LocalAsrModel>> =
+        models.partition { downloadStates[it.id] is DownloadState.Installed }
+
+    /**
+     * Returns all catalog models with installed ones pinned at the top in their original catalog
+     * order, followed by non-installed models in their original catalog order.
+     */
+    fun orderedModels(downloadStates: Map<String, DownloadState>): List<LocalAsrModel> {
+        val (installed, available) = partitionByInstalled(downloadStates)
+        return installed + available
+    }
 }

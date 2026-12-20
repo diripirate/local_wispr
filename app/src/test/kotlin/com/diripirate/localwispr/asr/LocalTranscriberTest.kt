@@ -96,4 +96,43 @@ class LocalTranscriberTest {
         assertTrue(whisperTurbo.supportsLanguage(DictationLanguage.CA))
         assertTrue(whisperTurbo.supportsExplicitLanguage)
     }
+
+    @Test
+    fun installedModelsArePinnedToTopAndReturnToOriginalOrderWhenDeleted() {
+        val originalIds = ModelCatalog.models.map { it.id }
+
+        // No models downloaded -> exact original order
+        val (noneInstalled, allAvailable) = ModelCatalog.partitionByInstalled(emptyMap())
+        assertTrue(noneInstalled.isEmpty())
+        assertEquals(originalIds, allAvailable.map { it.id })
+
+        // Download bottom-of-list models -> pinned to top preserving their relative catalog order
+        val statesWithTwoInstalled = mapOf(
+            "moonshine-en" to DownloadState.Installed,
+            "whisper-turbo" to DownloadState.Installed,
+            "canary-180m" to DownloadState.Downloading(0.5f, 70, 146),
+        )
+        val (installed, available) = ModelCatalog.partitionByInstalled(statesWithTwoInstalled)
+        assertEquals(listOf("whisper-turbo", "moonshine-en"), installed.map { it.id })
+        assertEquals(
+            originalIds.filterNot { it == "whisper-turbo" || it == "moonshine-en" },
+            available.map { it.id },
+        )
+        assertEquals(
+            listOf("whisper-turbo", "moonshine-en") + available.map { it.id },
+            ModelCatalog.orderedModels(statesWithTwoInstalled).map { it.id },
+        )
+
+        // Delete whisper-turbo -> returns cleanly to its original slot in the available list
+        val afterDelete = mapOf(
+            "moonshine-en" to DownloadState.Installed,
+            "whisper-turbo" to DownloadState.Idle,
+        )
+        val (installedAfter, availableAfter) = ModelCatalog.partitionByInstalled(afterDelete)
+        assertEquals(listOf("moonshine-en"), installedAfter.map { it.id })
+        assertEquals(
+            originalIds.filterNot { it == "moonshine-en" },
+            availableAfter.map { it.id },
+        )
+    }
 }

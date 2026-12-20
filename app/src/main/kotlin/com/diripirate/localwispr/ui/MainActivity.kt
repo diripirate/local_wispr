@@ -634,13 +634,16 @@ private fun ModelsTab(
     val resolvedActiveId = remember(settings.selectedLocalModelId, downloadStates) {
         LocalTranscriber.resolveActiveModel(ctx, settings.selectedLocalModelId)?.id ?: ""
     }
+    val (installedModels, availableModels) = remember(downloadStates) {
+        ModelCatalog.partitionByInstalled(downloadStates)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
+        item(key = "models_header") {
             Column {
                 Text("Modelos locales (Offline)", style = MaterialTheme.typography.headlineSmall)
                 Spacer(Modifier.height(4.dp))
@@ -651,13 +654,53 @@ private fun ModelsTab(
             }
         }
 
-        items(ModelCatalog.models, key = { it.id }) { model ->
+        if (installedModels.isNotEmpty()) {
+            item(key = "section_installed") {
+                Text(
+                    text = "Descargados (${installedModels.size})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = WisprColors.PrimarySoft,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+
+            items(installedModels, key = { it.id }) { model ->
+                val state = downloadStates[model.id] ?: DownloadState.Idle
+                val isActive = state is DownloadState.Installed && resolvedActiveId == model.id
+                ModelCard(
+                    model = model,
+                    state = state,
+                    isActive = isActive,
+                    modifier = Modifier.animateItem(),
+                    onSelect = { onSelectModel(model) },
+                    onDownload = { onDownloadModel(model) },
+                    onCancel = { onCancelDownload(model) },
+                    onDelete = { onDeleteModel(model) },
+                )
+            }
+
+            if (availableModels.isNotEmpty()) {
+                item(key = "section_available") {
+                    Text(
+                        text = "Disponibles para descargar",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = WisprColors.TextSecondary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+            }
+        }
+
+        items(availableModels, key = { it.id }) { model ->
             val state = downloadStates[model.id] ?: DownloadState.Idle
             val isActive = state is DownloadState.Installed && resolvedActiveId == model.id
             ModelCard(
                 model = model,
                 state = state,
                 isActive = isActive,
+                modifier = Modifier.animateItem(),
                 onSelect = { onSelectModel(model) },
                 onDownload = { onDownloadModel(model) },
                 onCancel = { onCancelDownload(model) },
@@ -672,12 +715,14 @@ private fun ModelCard(
     model: LocalAsrModel,
     state: DownloadState,
     isActive: Boolean,
+    modifier: Modifier = Modifier,
     onSelect: () -> Unit,
     onDownload: () -> Unit,
     onCancel: () -> Unit,
     onDelete: () -> Unit,
 ) {
     Card(
+        modifier = modifier,
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = WisprColors.Surface),
         border = BorderStroke(
