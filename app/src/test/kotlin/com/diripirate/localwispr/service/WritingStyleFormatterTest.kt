@@ -63,4 +63,29 @@ class WritingStyleFormatterTest {
         val decoded = WisprSettings.decodeAppStyles(encoded)
         assertEquals(original, decoded)
     }
+
+    @Test
+    fun formatterCapitalizesSentencesAndCleansStraySpacesInBothStyles() {
+        assertEquals(
+            "Hola, cómo estás? Todo bien! Nos vemos en google.com a las 3.5 horas.",
+            WritingStyleFormatter.format(
+                "hola , cómo estás ? todo bien ! nos vemos en google.com a las 3.5 horas .",
+                WritingStyle.NORMAL,
+            ),
+        )
+        assertEquals(
+            "¿Cómo estás? ¡Qué bien!\nSegunda línea aquí.",
+            WritingStyleFormatter.format(
+                "¿cómo estás? ¡qué bien!\nsegunda línea aquí.",
+                WritingStyle.NORMAL,
+            ),
+        )
+        assertEquals(
+            "Cómo estás? Qué bien!\nSegunda línea aquí",
+            WritingStyleFormatter.format(
+                "¿cómo estás? ¡qué bien!\nsegunda línea aquí.",
+                WritingStyle.INFORMAL,
+            ),
+        )
+    }
 }

@@ -33,7 +33,7 @@ object GeminiLiveClient {
         "https://generativelanguage.googleapis.com/v1beta/models"
 
     private const val MAX_PRE_SETUP_CHUNKS = 150
-    private const val FINISH_TIMEOUT_MS = 2400L
+    private const val FINISH_TIMEOUT_MS = 5000L
 
     private val wsClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -439,6 +439,7 @@ object GeminiLiveClient {
         language: DictationLanguage,
         smartMode: Boolean,
         customVocabulary: List<String>,
+        model: String = com.diripirate.localwispr.data.WisprSettings.DEFAULT_GEMINI_REST_MODEL,
     ): JSONObject {
         val langHint = if (language == DictationLanguage.AUTO) {
             "in the spoken language"
@@ -446,9 +447,9 @@ object GeminiLiveClient {
             "in ${language.englishName}"
         }
         val styleHint = if (smartMode) {
-            "Clean up filler words (um, uh, eh), fix punctuation, and resolve spoken self-corrections naturally while preserving the speaker's exact meaning."
+            "Clean up filler words (um, uh, eh, mmm, o sea), resolve spoken self-corrections naturally, and ALWAYS apply complete natural capitalization and punctuation (commas, periods, and inferred question/exclamation marks, using proper ¿...? and ¡...! in Spanish) while preserving the speaker's exact meaning."
         } else {
-            "Transcribe verbatim with accurate punctuation."
+            "Transcribe verbatim with accurate sentence capitalization and full natural punctuation (commas, periods, question and exclamation marks)."
         }
         val vocabHint = if (customVocabulary.isNotEmpty()) {
             " Pay special attention to these names/terms: ${customVocabulary.take(100).joinToString(", ")}."
@@ -464,12 +465,14 @@ object GeminiLiveClient {
                 put("data", Base64.getEncoder().encodeToString(wavBytes))
             }))
         }
+        val genCfg = JSONObject().apply {
+            GeminiPostProcessor.thinkingConfigForModel(model)?.let { put("thinkingConfig", it) }
+        }
         return JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().put("parts", parts)))
-            put("generationConfig", JSONObject().apply {
-                put("temperature", 0.0)
-                put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-            })
+            if (genCfg.length() > 0) {
+                put("generationConfig", genCfg)
+            }
         }
     }
 
@@ -482,8 +485,8 @@ object GeminiLiveClient {
         customVocabulary: List<String> = emptyList(),
         callback: (RestResult) -> Unit,
     ): Call {
-        val bodyJson = buildRestAudioBody(wavBytes, language, smartMode, customVocabulary)
         val cleanModel = model.trim().removePrefix("models/")
+        val bodyJson = buildRestAudioBody(wavBytes, language, smartMode, customVocabulary, cleanModel)
         val request = Request.Builder()
             .url("$REST_BASE/$cleanModel:generateContent?key=$apiKey")
             .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))

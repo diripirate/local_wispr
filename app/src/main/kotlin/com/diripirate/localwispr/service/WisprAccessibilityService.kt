@@ -190,6 +190,7 @@ class WisprAccessibilityService : AccessibilityService() {
     private val continuousLock = Any()
     private val continuousInsertedSegments = mutableListOf<String>()
     private val continuousRawSegments = mutableListOf<String>()
+    private var continuousPolishError: String? = null
 
     private val timerRunnable = object : Runnable {
         override fun run() {
@@ -942,6 +943,7 @@ class WisprAccessibilityService : AccessibilityService() {
         synchronized(continuousLock) {
             continuousInsertedSegments.clear()
             continuousRawSegments.clear()
+            continuousPolishError = null
         }
         sessionState = SessionState.RECORDING
         recordingStartMs = System.currentTimeMillis()
@@ -1169,15 +1171,21 @@ class WisprAccessibilityService : AccessibilityService() {
 
             if (sessionGen.get() != gen || rawText.isEmpty()) return@execute
 
-            val polishedOrRaw = if (settings.enableGeminiPolish &&
+            val polishResult = if (settings.enableGeminiPolish &&
                 settings.polishStyle != PolishStyle.VERBATIM &&
                 settings.geminiApiKey.isNotBlank() &&
                 !useGeminiRest
             ) {
-                polishSyncWithGemini(rawText, settings) ?: rawText
+                polishSyncWithGemini(rawText, settings)
             } else {
-                rawText
+                null
             }
+            if (polishResult != null && polishResult.text.isNullOrBlank()) {
+                val err = polishResult.error ?: "timeout"
+                Log.w(TAG, "Continuous Gemini polish failed: $err")
+                synchronized(continuousLock) { continuousPolishError = err }
+            }
+            val polishedOrRaw = polishResult?.text?.takeIf { it.isNotBlank() } ?: rawText
             val finalPiece = WritingStyleFormatter.format(polishedOrRaw, activeWritingStyle)
 
             if (sessionGen.get() != gen || finalPiece.isEmpty()) return@execute
@@ -1222,8 +1230,14 @@ class WisprAccessibilityService : AccessibilityService() {
             }
         }
 
-        val combinedFinal = synchronized(continuousLock) { continuousInsertedSegments.joinToString(" ").trim() }
-        val combinedRaw = synchronized(continuousLock) { continuousRawSegments.joinToString(" ").trim() }
+        val combinedFinal: String
+        val combinedRaw: String
+        val polishErr: String?
+        synchronized(continuousLock) {
+            combinedFinal = continuousInsertedSegments.joinToString(" ").trim()
+            combinedRaw = continuousRawSegments.joinToString(" ").trim()
+            polishErr = continuousPolishError
+        }
 
         if (combinedFinal.isEmpty()) {
             failAndReset("No se reconoció voz")
@@ -1250,7 +1264,11 @@ class WisprAccessibilityService : AccessibilityService() {
                 copyToClipboard(combinedFinal)
             }
             resetToIdle()
-            val msg = if (settings.alwaysCopyToClipboard) "✓ Dictado completo (copiado)" else "✓ Dictado completado"
+            val msg = when {
+                polishErr != null -> "✓ Insertado (pulido falló: ${summarizeError(polishErr)})"
+                settings.alwaysCopyToClipboard -> "✓ Dictado completo (copiado)"
+                else -> "✓ Dictado completado"
+            }
             showToastPill(msg, showUndo = false)
         }
     }
@@ -1286,9 +1304,9 @@ class WisprAccessibilityService : AccessibilityService() {
         return textOut
     }
 
-    private fun polishSyncWithGemini(rawText: String, settings: WisprSettings): String? {
+    private fun polishSyncWithGemini(rawText: String, settings: WisprSettings): GeminiPostProcessor.Result {
         val latch = CountDownLatch(1)
-        var polishedOut: String? = null
+        var resultOut = GeminiPostProcessor.Result(null, "timeout")
         val call = GeminiPostProcessor.polish(
             rawText = rawText,
             apiKey = settings.geminiApiKey,
@@ -1298,12 +1316,12 @@ class WisprAccessibilityService : AccessibilityService() {
             context = activeScreenContext,
             vocabulary = settings.parsedVocabulary(),
         ) { res ->
-            polishedOut = res.text?.trim()
+            resultOut = res.copy(text = res.text?.trim())
             latch.countDown()
         }
         activeHttpCall = call
-        latch.await(12, TimeUnit.SECONDS)
-        return polishedOut
+        latch.await(16, TimeUnit.SECONDS)
+        return resultOut
     }
 
     private fun getOrLoadLocalEngine(settings: WisprSettings): LocalTranscriber? =
@@ -1363,10 +1381,11 @@ class WisprAccessibilityService : AccessibilityService() {
         val settings = activeSettingsSnapshot
         val hasLocal = LocalTranscriber.resolveActiveModel(this, settings.selectedLocalModelId) != null
         if (settings.autoFallbackToLocal && hasLocal) {
+            Log.w(TAG, "Cloud error ($errorMsg); falling back to local model")
             mainHandler.post {
                 capsuleStatus?.text = "Usando modelo local…"
             }
-            transcribeLocally(gen, settings)
+            transcribeLocally(gen, settings, engineLabel = "Local (respaldo)")
             return
         }
         if (partial.isNotBlank()) {
@@ -1376,7 +1395,11 @@ class WisprAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun transcribeLocally(gen: Long, settings: WisprSettings) {
+    private fun transcribeLocally(
+        gen: Long,
+        settings: WisprSettings,
+        engineLabel: String = "Local",
+    ) {
         val wavFile = wavRecorder?.file ?: run {
             failAndReset("Audio no disponible")
             return
@@ -1407,7 +1430,7 @@ class WisprAccessibilityService : AccessibilityService() {
                 handleRawTranscriptReady(
                     gen = gen,
                     rawText = text,
-                    engineLabel = "Local",
+                    engineLabel = engineLabel,
                     alreadySmartFormatted = false,
                 )
             }
@@ -1455,7 +1478,15 @@ class WisprAccessibilityService : AccessibilityService() {
             if (!res.text.isNullOrBlank()) {
                 finishWithFinalText(gen, finalText = res.text, rawText = cleanedRaw, engineLabel = "$engineLabel + Gemini", polished = true)
             } else {
-                finishWithFinalText(gen, finalText = cleanedRaw, rawText = cleanedRaw, engineLabel = engineLabel, polished = false)
+                Log.w(TAG, "Gemini polish failed: ${res.error}")
+                finishWithFinalText(
+                    gen = gen,
+                    finalText = cleanedRaw,
+                    rawText = cleanedRaw,
+                    engineLabel = engineLabel,
+                    polished = false,
+                    polishError = res.error ?: "sin respuesta",
+                )
             }
         }
     }
@@ -1466,6 +1497,7 @@ class WisprAccessibilityService : AccessibilityService() {
         rawText: String,
         engineLabel: String,
         polished: Boolean,
+        polishError: String? = null,
     ) {
         if (sessionGen.get() != gen) return
         val settings = activeSettingsSnapshot
@@ -1498,13 +1530,27 @@ class WisprAccessibilityService : AccessibilityService() {
 
             resetToIdle()
             val msg = when {
+                inserted && polishError != null -> "✓ Insertado (pulido falló: ${summarizeError(polishError)})"
                 inserted && polished && settings.alwaysCopyToClipboard -> "✓ Pulido, insertado y copiado"
                 inserted && polished -> "✓ Pulido e insertado"
+                inserted && engineLabel.contains("respaldo") -> "✓ Insertado (respaldo local)"
                 inserted && settings.alwaysCopyToClipboard -> "✓ Insertado y copiado"
                 inserted -> "✓ Insertado"
                 else -> "Copiado al portapapeles"
             }
             showToastPill(msg, showUndo = inserted && lastRawUndoText != null)
+        }
+    }
+
+    private fun summarizeError(error: String): String {
+        val e = error.lowercase()
+        return when {
+            "429" in e || "quota" in e || "resource_exhausted" in e -> "límite cuota"
+            "401" in e || "403" in e || "api key" in e || "permission" in e -> "clave API"
+            "400" in e || "invalid" in e -> "petición 400"
+            "timeout" in e || "timed out" in e -> "tiempo agotado"
+            "unable to resolve" in e || "network" in e || "failed to connect" in e || "red" in e -> "sin red"
+            else -> error.take(26).trim()
         }
     }
 

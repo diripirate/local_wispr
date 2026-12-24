@@ -95,6 +95,12 @@ class LocalTranscriberTest {
         assertTrue(whisperTurbo.supportsLanguage(DictationLanguage.ES))
         assertTrue(whisperTurbo.supportsLanguage(DictationLanguage.CA))
         assertTrue(whisperTurbo.supportsExplicitLanguage)
+
+        val parakeetUltra = ModelCatalog.findById("parakeet-ultra")!!
+        assertEquals("sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8", parakeetUltra.archive)
+        assertEquals(ModelArchitecture.NEMO_TRANSDUCER, parakeetUltra.architecture)
+        assertTrue(parakeetUltra.supportsLanguage(DictationLanguage.ES))
+        assertTrue(parakeetUltra.hasAutoPunctuation)
     }
 
     @Test

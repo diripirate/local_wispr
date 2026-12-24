@@ -40,17 +40,30 @@ data class LocalAsrModel(
 object ModelCatalog {
     val models: List<LocalAsrModel> = listOf(
         LocalAsrModel(
+            id = "parakeet-ultra",
+            name = "Parakeet TDT 0.6B Ultra",
+            archive = "sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra-int8",
+            sizeMb = 465,
+            architecture = ModelArchitecture.NEMO_TRANSDUCER,
+            badge = "Recomendado",
+            summary = "Evolución de Parakeet v3 (25 idiomas) · Mayor precisión en Español e Inglés · Puntuación automática",
+            supportedLanguages = setOf("es", "en", "fr", "de", "it", "pt"),
+            supportsExplicitLanguage = false,
+            hasAutoPunctuation = true,
+            recommended = true,
+        ),
+        LocalAsrModel(
             id = "parakeet-v3",
             name = "Parakeet TDT 0.6B v3",
             archive = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
             sizeMb = 464,
             architecture = ModelArchitecture.NEMO_TRANSDUCER,
-            badge = "Recomendado",
+            badge = "25 idiomas",
             summary = "25 idiomas (ES, EN, FR, DE, IT, PT…) · Puntuación automática · Rápido y muy preciso",
             supportedLanguages = setOf("es", "en", "fr", "de", "it", "pt"),
             supportsExplicitLanguage = false,
             hasAutoPunctuation = true,
-            recommended = true,
+            recommended = false,
         ),
         LocalAsrModel(
             id = "moonshine-es",

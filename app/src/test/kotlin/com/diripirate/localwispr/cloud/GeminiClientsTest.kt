@@ -114,11 +114,15 @@ class GeminiClientsTest {
             context = ScreenContext(appLabel = "WhatsApp", textBeforeCursor = "Buenas, "),
             language = DictationLanguage.ES,
             vocabulary = listOf("Iñaki"),
+            model = "gemini-3.5-flash-lite",
         )
         assertTrue(body.has("systemInstruction"))
         assertTrue(body.has("contents"))
         val genCfg = body.getJSONObject("generationConfig")
-        assertEquals(0, genCfg.getJSONObject("thinkingConfig").getInt("thinkingBudget"))
+        assertFalse(genCfg.has("temperature"))
+        val thinkingCfg = genCfg.getJSONObject("thinkingConfig")
+        assertEquals("MINIMAL", thinkingCfg.getString("thinkingLevel"))
+        assertFalse(thinkingCfg.has("thinkingBudget"))
 
         val cleaned = ScreenContextCapture.validateAndCleanOutput(
             cleaned = "Buenas, quedamos el jueves.",
@@ -127,5 +131,28 @@ class GeminiClientsTest {
         )
         assertNotNull(cleaned)
         assertEquals("quedamos el jueves.", cleaned)
+    }
+
+    @Test
+    fun thinkingConfigAdaptsPerGeminiModelFamily() {
+        val lite = GeminiPostProcessor.thinkingConfigForModel("gemini-3.5-flash-lite")!!
+        assertEquals("MINIMAL", lite.getString("thinkingLevel"))
+
+        val flash38 = GeminiPostProcessor.thinkingConfigForModel("gemini-3.8-flash")!!
+        assertEquals("LOW", flash38.getString("thinkingLevel"))
+
+        val legacy25 = GeminiPostProcessor.thinkingConfigForModel("gemini-2.5-flash")!!
+        assertEquals(0, legacy25.getInt("thinkingBudget"))
+
+        assertNull(GeminiPostProcessor.thinkingConfigForModel("gemini-transcribe-1"))
+
+        val restBodyTranscribe = GeminiLiveClient.buildRestAudioBody(
+            wavBytes = byteArrayOf(1, 2, 3),
+            language = DictationLanguage.ES,
+            smartMode = true,
+            customVocabulary = emptyList(),
+            model = "gemini-transcribe-1",
+        )
+        assertFalse(restBodyTranscribe.has("generationConfig"))
     }
 }
